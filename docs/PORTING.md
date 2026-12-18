@@ -63,11 +63,18 @@ gap list is hardware, the `0xC00` handler, and DSP microcode:
 - **DSP/ARAM/AI**: CPU↔DSP mailboxes, DSPCR (reset self-clear when the
   ROM hello is queued), ARAM DMA (16 MiB buffer, physical or guest
   addresses), AI DMA scheduling/sample counter, DTK stream decode
-  (Hashi) pushed to EoP audio. DSP ROM/INIT/AX mailboxes are served at
-  mailbox level (upload parameters, AX yield); full AX mixing is not
-  implemented (see STATUS).
+  (Hashi) pushed to EoP audio. DSP ROM/INIT mailboxes are served at
+  mailbox level (upload parameters). The AX microcode's work is done by
+  the host (`host/gc_ax.cpp`): each command list (the SDK's
+  `__AXNextFrame` and MusyX's `salBuildCommandList`, studios chained by
+  SETUP / DL_AND_VOL_MIX / UPLOAD_LRS, lists by MORE) is run when its
+  address is mailed; voices are decoded from ARAM (DSP-ADPCM, PCM16,
+  PCM8), resampled, enveloped, mixed with the per-millisecond PB updates,
+  and the DSP-owned PB fields are written back so voices end and loop for
+  the game. AX PBs in this SDK are 0xEC bytes. AI-DMA buffers go to EoP
+  audio as they finish playing. Unknown commands/formats are loud stops.
 - **SPR/time**: DEC one-shot timer, HID0/HID2/L2CR/BATs/SPRG backing
-  store, PVR `0x00083214`, timebase advancing at CPU/4, idle-loop time
+  store, PVR `0x00083214`, timebase and decrementer at CPU/12 (bus/4), idle-loop time
   skip to the next scheduled event.
 - **Vector stubs** (`0x500`/`0x900`/`0xC00`/…): a bounded runner executes
   only the SDK stub forms (SPRG save/restore, MSR moves, loads/stores,
@@ -94,4 +101,9 @@ template, not a release candidate. See `docs/STATUS.md`.
 
 Slot A is a raw card image (`--save-dir`, default `<gameid>-A.raw`),
 factory-formatted on first use with Hashi, persisted after program/
-erase. Not yet verified end-to-end (see STATUS).
+erase. A finished erase or page program raises EXIINT on EXI channel 0
+when the game has enabled card interrupts (command `81 01`); without it the
+SDK's block-map update stops after the erase and the card reads as
+damaged. The game creates its save (`bayblade2002`, 7 blocks) and reads it
+back on the next boot; continuing a saved player is not verified yet
+(see STATUS).

@@ -16,10 +16,14 @@ notice (`third_party/hashi/LICENSE-MIT.txt`).
 
 ## Status
 
-Boot and SDK initialisation run end to end (OS/EXI/SI/DSP banners, memory
-card probe, pad probe, interrupts, PPCSync). The first known fault is in
-early heap/table initialisation — see `docs/STATUS.md` for the exact stop
-and what is not yet verified. Read that before claiming anything plays.
+**Fights are playable natively** (direct host runs on Linux, driven live in
+the EoP window): tournament matches with launches, collisions, Bit-Beast
+attacks on both sides and Sleep Out results; the game's MusyX/AX audio
+frames are mixed by the host; the memory card creates the game's save and
+reads it back. Not yet verified: continuing a saved player after a
+restart, the launcher/package path, Windows/Android, netplay, and listening
+to the audio. `docs/STATUS.md` has the exact verified list and the open
+faults — read it before claiming more.
 
 ## Build
 
@@ -52,7 +56,28 @@ fallback. Build it from https://github.com/thebabyhippo303/eye-of-providence
 
 Useful run options: `--frames N`, `--seconds N`, `--uncapped`,
 `--status-every N`, `--trace-{mmio,spr,di,si,dsp,exi} N`, `--save-dir DIR`,
-`--card-a FILE`. `temporal` — see `--help`.
+`--card-a FILE`, `--eop-dir DIR`; see `--help`.
+
+Diagnostic environment variables: `BEY_PAD_RECORD=FILE` records the pad by
+field, `BEY_PAD_REPLAY=FILE` replays it (then hands control back to live
+input; use a new empty `--save-dir` for each replay), `BEY_TRACE_PAD`,
+`BEY_TRACE_MC` (memory-card commands), `BEY_DUMP_RAM=FILE` (guest RAM at a
+loud stop).
+
+## Playing
+
+EoP's GameCube keys: A = `x`, B = `z`, X = `c`, Y = `s`, Z = `d`,
+L/R = `q`/`w`, Start = `Return`, stick = arrow keys.
+
+- Lobby: stick walks (B runs), A talks. Walk to *Tournament* or
+  *Free Battle* to start a match.
+- Launch: after the Gimmick screen ("Push A") and the 3-2-1 countdown, your
+  INDICATOR bar fills gold during "Let it…" — press **A** while it fills,
+  before "Rip!". Pressing during the countdown, or too late, is a missed
+  launch (a point to the opponent). **B** instead of A is a Bit-Beast launch
+  when Legend Power is full.
+- Battle: stick steers, A on a hit builds Legend Power, B fires your
+  Bit-Beast (or dodges the opponent's), Z switches the camera, Start pauses.
 
 ## Smoke test
 
@@ -66,9 +91,12 @@ ctest --test-dir build --output-on-failure   # Hashi gc-dev contract test
 
 | Path | What |
 |---|---|
-| `host/` | The host: DOL/disc loader, Flipper device model (CP/PE/VI/PI/MI/DSP+ARAM+AI/DI/SI/EXI/GP), timing + interrupts, EoP session glue, memory card (Hashi), IPL RTC/SRAM over EXI |
+| `host/` | The host: DOL/disc loader, Flipper device model (CP/PE/VI/PI/MI/DSP+ARAM+AI/DI/SI/EXI/GP), timing + interrupts, EoP session glue (Direct GX records, audio), memory card (Hashi format), IPL RTC/SRAM/font over EXI, REL core switching |
+| `host/gc_ax.cpp` | The AX DSP microcode's frame work done by the host: SDK and MusyX command lists, voice decode (ADPCM/PCM), resampling, mixing, AI-DMA output |
+| `lift/` | Kit 07 patch, lift profiles for the DOL and the two REL modules, Direct GX profiles |
 | `scripts/make_core.sh` | Pinned Kit 07 lift + compile of the user's disc |
 | `scripts/build_all.sh` | Host build (+ core if a disc is given) |
+| `scripts/gate.sh` | Source gate: EoP required, no FIFO/emulator paths |
 | `launcher/launcher.py` | Minimal launcher wrapper (finds core/disc/EoP, runs the host) |
 | `third_party/hashi/` | Vendored Hashi components (MIT): `gc-dev` (DTK/memory-card/SRAM) and `gc-cheats` |
 | `docs/PORTING.md` | Route, rules, and how each piece was implemented |
