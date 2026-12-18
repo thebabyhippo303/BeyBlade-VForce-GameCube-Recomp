@@ -1181,21 +1181,48 @@ void si_transfer(Machine& m) {
 
 void si_poll(Machine& m) {
     bool any = false;
-    uint8_t* buf = reinterpret_cast<uint8_t*>(&m.mmio[0x6480 / 2]);
     for (int ch = 0; ch < 4; ++ch) {
         if (!((m.si_poll_reg >> (7 - ch)) & 1u)) continue;
         if (!si_pad_present(m, ch)) {
             m.si_sr |= (0x08u << (8 * (3 - ch))); // NOREP
             continue;
         }
-        uint8_t report[11];
-        si_fill_pad_report(m, ch, report);
-        uint8_t* slot = buf + ch * 32;
-        for (int i = 0; i < 11; ++i) {
-            u16& w = reinterpret_cast<u16*>(slot)[i / 2];
-            if (i & 1) w = u16((w & 0xFF00) | report[i]);
-            else w = u16((w & 0x00FF) | (uint32_t(report[i]) << 8));
+        // Poll answer into SICxINBUFH/L (0xCC006404/08 + ch*12) in the
+        // analog mode the game set in SICxOUTBUF (0x00400300 | mode << 8).
+        const u32 out = (u32(m.mmio[(0x6400 + ch * 12) / 2]) << 16) | m.mmio[(0x6402 + ch * 12) / 2];
+        const u32 mode = (out >> 8) & 7u;
+        if (mode != 3) m.loud_stop("SI poll in an analog mode other than 3", out);
+        PadState pad = m.pads[ch];
+        if (ch == 0) {
+            pad.buttons = m.live_buttons.load();
+            pad.x = m.live_x.load(); pad.y = m.live_y.load();
+            pad.cx = m.live_cx.load(); pad.cy = m.live_cy.load();
+            pad.l = m.live_l.load(); pad.r = m.live_r.load();
+            // Diagnostics: BEY_PAD_SCRIPT="FIELD:BUTTONS:FIELDS,..." holds
+            // buttons (hex) from a field for a number of fields (headless runs).
+            if (const char* s = std::getenv("BEY_PAD_SCRIPT")) {
+                for (const char* p = s; *p;) {
+                    char* e = nullptr;
+                    const u64 at = std::strtoull(p, &e, 10);
+                    const u32 b = (e && *e == ':') ? u32(std::strtoul(e + 1, &e, 16)) : 0;
+                    const u64 len = (e && *e == ':') ? std::strtoull(e + 1, &e, 10) : 0;
+                    if (m.fields >= at && m.fields < at + len) pad.buttons |= b;
+                    p = (e && *e == ',') ? e + 1 : (e && *e ? e : p + std::strlen(p));
+                    if (!e || (*e && *e != ',')) break;
+                }
+            }
         }
+        auto axis = [](int32_t v) { return u32(std::clamp(v, -128, 127) + 128); }; // 0x80 = centre
+        // Buttons in the high half (Left 1, Right 2, Down 4, Up 8, Z 0x10,
+        // R 0x20, L 0x40, A 0x100, B 0x200, X 0x400, Y 0x800, Start 0x1000)
+        // plus 0x80 (the pad reports with its origin); stick Y up = larger.
+        const u32 hi = ((u32(pad.buttons) & 0x1F7Fu) | 0x0080u) << 16 | axis(pad.x) << 8 | axis(-pad.y);
+        const u32 lo = axis(pad.cx) << 24 | axis(-pad.cy) << 16 |
+                       u32(std::clamp<int32_t>(pad.l, 0, 255)) << 8 | u32(std::clamp<int32_t>(pad.r, 0, 255));
+        m.mmio[(0x6404 + ch * 12) / 2] = u16(hi >> 16);
+        m.mmio[(0x6406 + ch * 12) / 2] = u16(hi);
+        m.mmio[(0x6408 + ch * 12) / 2] = u16(lo >> 16);
+        m.mmio[(0x640A + ch * 12) / 2] = u16(lo);
         m.si_sr |= (0x20u << (8 * (3 - ch))); // RDST
         any = true;
     }
@@ -1357,7 +1384,12 @@ u16 mmio_read16(Machine& m, u32 addr) {
         if (off == 0x38) return u16(m.si_sr >> 16);
         if (off == 0x3A) return u16(m.si_sr & 0xFFFF);
         if (off == 0x3C) return 0;
-        if (off >= 0x80) return m.mmio[addr / 2];
+        if (off < 0x30 && off % 12 == 4) { // INBUFH (its high half): reading it takes the poll data
+            m.si_sr &= ~(0x20u << (8 * (3 - off / 12)));
+            if (std::getenv("BEY_TRACE_PAD") && (m.mmio[addr / 2] & 0x1F7F))
+                std::fprintf(stderr, "[padread] field=%llu ch=%u inbufh=%04x%04x pc=%08x\n", (unsigned long long)m.fields,
+                             off / 12, m.mmio[addr / 2], m.mmio[addr / 2 + 1], m.cpu.pc);
+        }
         return m.mmio[addr / 2];
     }
     case 0x6800: { // EXI, three channels of 0x14 bytes, 16-bit halves of 32-bit regs
@@ -2283,12 +2315,9 @@ void fire_events(Machine& m) {
                                  m.cpu.gpr[31], polled ? rd16be(polled) : 0xFFFF, m.dspcr, m.dsp_mail.size());
                 }
                 dtk_advance(m);
-                if (m.si_poll_reg && m.now >= m.si_poll_next_at) {
-                    si_poll(m);
-                    const u32 x = (m.si_poll_reg >> 16) & 0x3FFu;
-                    const u64 interval = u64(x ? x : 1) * (kVIFieldCycles / 2);
-                    m.si_poll_next_at = m.now + interval;
-                }
+                // SIPOLL: Y polls per field, X lines apart. Every field gets a
+                // fresh report (the SDK reads the latest one each frame).
+                if (m.si_poll_reg && ((m.si_poll_reg >> 8) & 0xFFu)) si_poll(m);
                 vi_present(m);
                 if (m.opt.frames && m.fields >= m.opt.frames) {
                     m.quit = true;
@@ -2356,6 +2385,8 @@ void live_input(const SagasLivePad* pad) {
     if (pad->port > 3) return;
     // Renderer window buttons use the SagasLivePad mask, which matches
     // the GC pad report bits used by si_execute.
+    if (std::getenv("BEY_TRACE_PAD") && pad->buttons != m.live_buttons.load())
+        std::fprintf(stderr, "[pad] buttons %04x stick %d,%d\n", pad->buttons, pad->x, pad->y);
     m.live_buttons.store(pad->buttons);
     m.live_x.store(pad->x);
     m.live_y.store(pad->y);
