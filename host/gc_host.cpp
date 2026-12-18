@@ -1586,12 +1586,15 @@ u16 mmio_read16(Machine& m, u32 addr) {
         if (off == 0x02) return u16(m.pi_cause & 0xFFFF);
         if (off == 0x04) return u16(m.pi_mask >> 16);
         if (off == 0x06) return u16(m.pi_mask & 0xFFFF);
-        if (off == 0x0C) return u16(m.cp_base & 0xFFFF);
-        if (off == 0x0E) return u16(m.cp_base >> 16);
-        if (off == 0x10) return u16(m.cp_end & 0xFFFF);
-        if (off == 0x12) return u16(m.cp_end >> 16);
-        if (off == 0x14) return u16(m.cp_wptr & 0xFFFF);
-        if (off == 0x16) return u16(m.cp_wptr >> 16);
+        // FIFO base / end / write pointer: 32-bit registers, high half at the
+        // lower address like the cause and mask (GXGetFifoPtrs reads the write
+        // pointer as one word and makes it cached: OSPhysicalToCached).
+        if (off == 0x0C) return u16(m.cp_base >> 16);
+        if (off == 0x0E) return u16(m.cp_base & 0xFFFF);
+        if (off == 0x10) return u16(m.cp_end >> 16);
+        if (off == 0x12) return u16(m.cp_end & 0xFFFF);
+        if (off == 0x14) return u16(m.cp_wptr >> 16);
+        if (off == 0x16) return u16(m.cp_wptr & 0xFFFF);
         return m.mmio[addr / 2];
     case 0x4000: // MI
         return 0;
@@ -1725,12 +1728,12 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
             }
             m.pi_mask = (m.pi_mask & 0xFFFF0000u) | v;
         }
-        if (off == 0x0C) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
-        if (off == 0x0E) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x10) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
-        if (off == 0x12) m.cp_end = (m.cp_end & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x14) m.cp_wptr = (m.cp_wptr & 0xFFFF0000u) | v;
-        if (off == 0x16) m.cp_wptr = (m.cp_wptr & 0xFFFF) | (u32(v) << 16);
+        if (off == 0x0C) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
+        if (off == 0x0E) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
+        if (off == 0x10) m.cp_end = (m.cp_end & 0xFFFF) | (u32(v) << 16);
+        if (off == 0x12) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
+        if (off == 0x14) m.cp_wptr = (m.cp_wptr & 0xFFFF) | (u32(v) << 16);
+        if (off == 0x16) m.cp_wptr = (m.cp_wptr & 0xFFFF0000u) | v;
         m.cp_active = m.cp_base != 0 && m.cp_end > m.cp_base;
         break;
     case 0x5000: // DSP / ARAM / AI DMA
