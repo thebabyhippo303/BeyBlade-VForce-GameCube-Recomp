@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <deque>
 #include <dirent.h>
 #include <link.h>
@@ -199,7 +200,7 @@ struct SagasLivePad {
 typedef void (*SagasLiveInput)(const SagasLivePad*);
 // Host statistics for the renderer's performance overlay (sagas_gx_host_stats).
 struct SagasHostStats {
-    double emu_seconds, speed, cpu_busy, idle_skip;
+    double emu_seconds, speed, cpu_busy, gpu_wait, idle_skip; // the renderer's layout (gx_session.h)
     char scene[96];
     unsigned long long field;
     int rec_segment;
@@ -328,13 +329,38 @@ class EopSession {
 
     // Drained on the CPU thread: draw-done count and executed tokens.
     std::atomic<uint32_t> finish_done{0};
-    // Draw-done / token requests the host published (counted by the stream
-    // tap, CPU thread) against what the renderer executed: BEY_TRACE_FIN.
-    uint32_t fin_req = 0, tok_req = 0;
-    uint64_t display_copies = 0;                 // EFB -> XFB copies: one per game picture
-    uint32_t copy_src_wh = 0, copy_go = 0;        // BEY_TRACE_FIN: the last copy's source size and trigger
-    std::atomic<uint32_t> tok_done{0};
     struct Token { uint32_t value; bool irq; };
+    // Draw-done / token requests the host published (counted by the stream
+    // tap on the CPU thread, in stream order) against what the renderer has
+    // executed (its callbacks only count). Deterministic GPU sync (from the
+    // Nimbus host): the host raises these at the emulated point where it
+    // published them, after waiting for the renderer to execute them.
+    uint32_t fin_req = 0, tok_req = 0;
+    std::deque<Token> host_tokens;               // requested tokens not yet raised
+    // Waits until the renderer has executed every request published so far.
+    // A renderer can hold staged records until its next present: after 2 ms
+    // they are handed over with a stream sync. Never hangs: after 2 s more it
+    // gives up (the game then sees the request as done). Returns wall seconds.
+    double wait_executed() {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto done = [&] {
+            return (finish_done.load(std::memory_order_acquire) >= fin_req &&
+                    tok_done.load(std::memory_order_acquire) >= tok_req) || closed();
+        };
+        std::unique_lock<std::mutex> lock(sync_mu_);
+        if (!sync_cv_.wait_for(lock, std::chrono::milliseconds(2), done)) {
+            lock.unlock();
+            stream_sync_(gx_);
+            lock.lock();
+            if (!sync_cv_.wait_for(lock, std::chrono::seconds(2), done))
+                std::fprintf(stderr, "beyblade-gc: renderer did not execute draw-done %u/%u, tokens %u/%u within 2 s\n",
+                             finish_done.load(), fin_req, tok_done.load(), tok_req);
+        }
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    uint64_t display_copies = 0;                 // EFB -> XFB copies: one per game picture
+    uint32_t copy_src_wh = 0, copy_go = 0, copy_dest = 0; // BEY_TRACE_FIN: the last copy's source size, trigger, destination
+    std::atomic<uint32_t> tok_done{0};
     std::vector<Token> take_tokens() {
         std::lock_guard<std::mutex> lock(token_mu_);
         std::vector<Token> out;
@@ -350,10 +376,17 @@ class EopSession {
             e->tokens_.push_back({token & 0xFFFFu, irq != 0});
         }
         e->tok_done.fetch_add(1, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(e->sync_mu_);
+        e->sync_cv_.notify_all();
     }
     static void finish_cb(void* user) {
-        static_cast<EopSession*>(user)->finish_done.fetch_add(1, std::memory_order_release);
+        EopSession* e = static_cast<EopSession*>(user);
+        e->finish_done.fetch_add(1, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(e->sync_mu_);
+        e->sync_cv_.notify_all();
     }
+    std::mutex sync_mu_;
+    std::condition_variable sync_cv_;
     std::mutex token_mu_;
     std::vector<Token> tokens_;
     static void tap_cb(void* user, uint64_t, const bey::NimbusGxCmd* cmds, uint32_t ncmds, const uint32_t*, uint32_t) {
@@ -366,9 +399,13 @@ class EopSession {
             case bey::kGxBp:
                 ++e->tap_bp_records;
                 if (cmds[i].a == 0x4A) e->copy_src_wh = cmds[i].b;
+                if (cmds[i].a == 0x4B) e->copy_dest = (cmds[i].b & 0xFFFFFFu) << 5;
                 if (cmds[i].a == 0x52 && (cmds[i].b & (1u << 14))) { ++e->display_copies; e->copy_go = cmds[i].b; } // copy to XFB
                 else if (cmds[i].a == 0x45 && (cmds[i].b & 0xFFu) == 0x02u) ++e->fin_req; // draw done (the renderer's condition)
-                else if (cmds[i].a == 0x47 || cmds[i].a == 0x48) ++e->tok_req;     // PE token
+                else if (cmds[i].a == 0x47 || cmds[i].a == 0x48) {                  // PE token (0x48: with interrupt)
+                    ++e->tok_req;
+                    e->host_tokens.push_back({cmds[i].b & 0xFFFFu, cmds[i].a == 0x48});
+                }
                 break;
             case bey::kGxCp: ++e->tap_cp_records; break;
             default: ++e->tap_other_records; break;
@@ -504,6 +541,11 @@ struct Machine {
     u16 pe_token = 0;
     u16 pe_ctrl = 0;              // PE 0x0A: b0/b1 token/finish int enable, b2/b3 token/finish int status
     u32 pe_finish_seen = 0;      // renderer draw-done reports already taken
+    // Deterministic GPU sync (BEY_DET_SYNC=0: raise PE interrupts when the
+    // renderer reports, at whatever emulated point that happens to be).
+    bool det_sync = !(BENV("BEY_DET_SYNC") && !std::strcmp(BENV("BEY_DET_SYNC"), "0"));
+    u32 det_fin_raised = 0;      // draw-done requests already raised to the game
+    double gpu_wait_s = 0;       // wall seconds the CPU thread waited for the renderer
 
     // DEC timer (SPR 22).
     bool dec_armed = false;
@@ -621,6 +663,13 @@ struct Machine {
         return ram + off;
     }
     void trace_mmio_access(u32 addr, bool write, u64 value, u8 size) {
+        if (const char* r = BENV("BEY_TRACE_VI")) { // diagnostics: "LO:HI" fields, every VI register access
+            static const unsigned long long lo = std::strtoull(r, nullptr, 10),
+                hi = std::strchr(r, ':') ? std::strtoull(std::strchr(r, ':') + 1, nullptr, 10) : ~0ull;
+            if ((addr & 0xFFFFFF00u) == 0xCC002000u && fields >= lo && fields <= hi)
+                std::fprintf(stderr, "[vi%s] field=%llu half=%u off=%02x size=%u v=%llx pc=%08x lr=%08x\n", write ? "wr" : "rd",
+                             (unsigned long long)fields, vi_half_line, addr & 0xFFu, size, (unsigned long long)value, cpu.pc, cpu.lr);
+        }
         if (!opt.trace_mmio) return;
         int& seen = mmio_trace_seen[addr];
         if (seen < opt.trace_mmio) {
@@ -1193,9 +1242,30 @@ void gp_host_store(Machine& m, u64 value, u8 size) {
     for (int i = int(size) - 1; i >= 0; --i) m.gp_buf[(*m.gp_n)++] = u8(value >> (8 * i));
 }
 
+void pe_update_irq(Machine& m); // fwd
+// Deterministic GPU sync: the draw-done and token requests just published are
+// raised here, at the end of the slice that published them (an emulated point
+// that depends only on the game), once the renderer has executed them (so the
+// game cannot reuse vertex or texture memory the renderer still reads).
+void det_sync(Machine& m) {
+    EopSession& e = m.eop;
+    if (e.fin_req == m.det_fin_raised && e.host_tokens.empty()) return;
+    m.gpu_wait_s += e.wait_executed();
+    if (e.fin_req != m.det_fin_raised) {
+        m.det_fin_raised = e.fin_req;
+        m.pe_ctrl |= 0x8;
+    }
+    for (; !e.host_tokens.empty(); e.host_tokens.pop_front()) {
+        m.pe_token = u16(e.host_tokens.front().value);
+        if (e.host_tokens.front().irq) m.pe_ctrl |= 0x4;
+    }
+    pe_update_irq(m);
+}
+
 void gx_flush(Machine& m) {
     host_gx_lift(0);
     m.eop.publish();
+    if (m.det_sync) det_sync(m);
 }
 
 u32 vi_xfb_top(const Machine& m) {
@@ -1237,10 +1307,10 @@ void vi_present(Machine& m) {
     if (const char* r = BENV("BEY_TRACE_FIN")) { // diagnostics: "LO:HI" fields, GPU sync state per field
         static unsigned long long lo = std::strtoull(r, nullptr, 10), hi = std::strchr(r, ':') ? std::strtoull(std::strchr(r, ':') + 1, nullptr, 10) : ~0ull;
         if (m.fields >= lo && m.fields <= hi)
-            std::fprintf(stderr, "[fin] field=%llu draw-done %u/%u tokens %u/%u copies %llu (src %ux%u go %06x xfb %08x) draws %llu pc=%08x lr=%08x\n",
+            std::fprintf(stderr, "[fin] field=%llu draw-done %u/%u tokens %u/%u copies %llu (src %ux%u go %06x dest %08x tfbl %08x bfbl %08x half %u dcr %08x) draws %llu pc=%08x lr=%08x\n",
                          (unsigned long long)m.fields, m.eop.finish_done.load(), m.eop.fin_req, m.eop.tok_done.load(),
                          m.eop.tok_req, (unsigned long long)m.eop.display_copies, (m.eop.copy_src_wh & 0x3FFu) + 1,
-                         ((m.eop.copy_src_wh >> 10) & 0x3FFu) + 1, m.eop.copy_go, vi_xfb_top(m), (unsigned long long)m.lift_draws,
+                         ((m.eop.copy_src_wh >> 10) & 0x3FFu) + 1, m.eop.copy_go, m.eop.copy_dest, vi_xfb_top(m), vi_reg32(m, 0x24), m.vi_half_line, vi_reg32(m, 0x00), (unsigned long long)m.lift_draws,
                          m.cpu.pc, m.cpu.lr);
     }
     m.draws_at_present = m.lift_draws;
@@ -1421,6 +1491,10 @@ void pe_update_irq(Machine& m) {
 // Renderer progress -> PE state: draw-done sets the finish status, an
 // executed token sets the token register (and its status for BP 0x48).
 void pe_poll(Machine& m) {
+    if (m.det_sync) { // raised by det_sync; the renderer's reports only count
+        m.eop.take_tokens();
+        return;
+    }
     const u32 done = m.eop.finish_done.load(std::memory_order_acquire);
     bool changed = false;
     if (done != m.pe_finish_seen) {
@@ -2513,15 +2587,22 @@ void fire_events(Machine& m) {
                     break;
                 }
             }
-            if (m.vi_half_line & 1) break;
             {
-                // Beam compare: each status register raises its top bit when
-                // its programmed vertical line (bits 16..25) is reached.
+                // Beam compare: each display interrupt register raises its top
+                // bit on the half-line where its vertical line (VCT, bits
+                // 16..26) is reached and whose half its horizontal count (HCT,
+                // bits 0..10) selects: past the half-line width (HTR0 HLW, bits
+                // 0..9) is the second half. The SDK sets DI0 to line 263, second
+                // half = half-line 525, the first of the odd field; firing it on
+                // 524 (still the even field) put both of a frame's buffer swaps
+                // into one field, so a 60-picture game showed only 30.
                 const u32 vct = 1 + m.vi_half_line / 2;
+                const u32 hlw = vi_reg32(m, 0x04) & 0x3FFu;
                 for (int i = 0; i < 4; ++i) {
                     const u32 off = 0x30 + 4 * i;
                     const u32 r = vi_reg32(m, off);
-                    if (((r >> 16) & 0x3FFu) == vct) vi_set_reg32(m, off, r | 0x80000000u);
+                    const u32 half = (r & 0x7FFu) > hlw ? 1u : 0u;
+                    if (((r >> 16) & 0x7FFu) == vct && (m.vi_half_line & 1u) == half) vi_set_reg32(m, off, r | 0x80000000u);
                 }
                 vi_update_irq(m);
             }
@@ -3305,7 +3386,7 @@ int main(int argc, char** argv) {
             // Once per wall second: the performance overlay's numbers.
             static auto last_t = wall_start;
             static u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
-            static double last_slept = 0;
+            static double last_slept = 0, last_gpu_wait = 0;
             const auto t = std::chrono::steady_clock::now();
             const double dt = std::chrono::duration<double>(t - last_t).count();
             if (dt >= 1.0) {
@@ -3314,7 +3395,8 @@ int main(int argc, char** argv) {
                 SagasHostStats st{};
                 st.emu_seconds = double(m.now) / double(kCpuHz);
                 st.speed = emu / dt;
-                st.cpu_busy = std::clamp(1.0 - (m.slept - last_slept) / dt, 0.0, 1.0);
+                st.gpu_wait = std::clamp((m.gpu_wait_s - last_gpu_wait) / dt, 0.0, 1.0);
+                st.cpu_busy = std::clamp(1.0 - (m.slept - last_slept) / dt - st.gpu_wait, 0.0, 1.0);
                 st.idle_skip = m.now > last_now ? double(m.idle_skipped - last_skip) / double(m.now - last_now) : 0.0;
                 st.field = m.fields;
                 m.eop.metrics(double(m.xfb_flips - last_flips) / dt, double(m.fields - last_fields) / dt, st.speed);
@@ -3322,12 +3404,12 @@ int main(int argc, char** argv) {
                 // Headroom: the speed the CPU thread could sustain unpaced.
                 if (st.cpu_busy > 0.01) m.eop.max_speed(st.speed / st.cpu_busy);
                 if (BENV("BEY_TRACE_PERF"))
-                    std::fprintf(stderr, "[perf] field=%llu rel=%u fps=%.1f vps=%.1f speed=%.3f cpu=%.2f idle=%.2f\n",
+                    std::fprintf(stderr, "[perf] field=%llu rel=%u fps=%.1f vps=%.1f speed=%.3f cpu=%.2f gpuwait=%.2f idle=%.2f\n",
                                  (unsigned long long)m.fields, m.scene_rel,
                                  double(m.xfb_flips - last_flips) / dt, double(m.fields - last_fields) / dt, st.speed,
-                                 st.cpu_busy, st.idle_skip);
+                                 st.cpu_busy, st.gpu_wait, st.idle_skip);
                 last_t = t; last_now = m.now; last_fields = m.fields; last_flips = m.xfb_flips;
-                last_skip = m.idle_skipped; last_slept = m.slept;
+                last_skip = m.idle_skipped; last_slept = m.slept; last_gpu_wait = m.gpu_wait_s;
             }
         }
     }

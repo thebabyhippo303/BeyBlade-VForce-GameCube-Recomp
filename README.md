@@ -125,6 +125,34 @@ way), Windows/Android, netplay, and listening to the audio.
 
 ## Performance
 
+**Correction (later on 12-18).** The host fired the second VI display
+interrupt of each frame half a line early, so this game, which renders a
+full picture every field into alternating buffers, had only every other
+picture shown: 30 on screen while it rendered 60. The tables further down
+were measured before that fix and count rendered pictures. The host is
+fixed (the overlay now reads 60 FPS in battle) and GPU sync is now
+deterministic, so a replay is exact. Re-measured since, whole recorded route
+(registration, hall, tournament, battle; 21,000 fields), uncapped, Eye of
+Providence 0.1.2 release, renderer at 1×. Each arm turns one thing off;
+every deterministic arm replays the identical route (20,849 pictures):
+
+| Arm | Avg FPS | 1% low | Lowest second | Frame ms p99 |
+|---|---|---|---|---|
+| everything on (two runs) | 304.0 / 304.1 | 127.0 / 127.5 | 130 / 131 | 7.9 / 7.8 |
+| core at `-O0` | 63.6 | 31.7 | 7 | 31.5 |
+| original-texture cache at 64 MiB (EoP 0.1.1 limit) | 137.3 | 7.3 | 1 | 137.9 |
+| no idle-loop skip | 263.8 | 125.1 | 91 | 8.0 |
+| no thread placement | 291.4 | 114.7 | 127 | 8.7 |
+| no 2 MiB pages | 301.7 | 128.2 | 116 | 7.8 |
+| no deterministic GPU sync | 348.6 | 131.2 | 130 | 7.6 (a different match: not exact) |
+
+At real speed the overlay shows 60 FPS, Speed 100% and Max 466–486%
+(headroom) in the tournament. A real-speed frame-time table on a new route
+recorded under deterministic sync is still to do; the route used above was
+recorded before the sync existed, so in the battle stretch it replays a
+different (but every time the same) sequence of Gimmick screens and launches
+than the one played.
+
 Measured 2026-12-18 on the laptop (Intel Core Ultra 7 155H, Arc
 graphics, Linux, 15 GB), with the Eye of Providence **0.1.2 release** and
 the `-O2` core `setup.sh` builds. Every run replays the same recorded
@@ -198,12 +226,9 @@ whole route, uncapped (two runs with everything on differ by about 10%):
 the renderer's GX thread is about 97% and its GPU thread 100% busy. The
 next work is in the renderer, not this host.
 
-**Note on the overlay's FPS row.** Eye of Providence's overlay counts
-changes of the displayed XFB address. This game copies a new picture into
-the same XFB every field and swaps the address only every other field, so
-the overlay shows 30 while the game makes 60 different pictures a second
-(`BEY_TRACE_FIN` shows one 640×448 copy per field). The tables above count
-the copies.
+**The overlay's FPS row** counts pictures that reach the screen. Before the
+VI fix it showed 30 here, and it was right: only every other rendered
+picture was shown. It now shows 60.
 
 Not measured yet: Windows and Android (no builds of this port for them
 yet), PGO/BOLT, and the paced run through the launcher on other machines.
@@ -225,11 +250,15 @@ each replay its own empty `--save-dir`. Other switches: `BEY_TRACE_PAD`,
 `BEY_TRACE_MC` (memory-card commands), `BEY_TRACE_PERF` (the overlay's
 numbers once a second), `BEY_DUMP_RAM=FILE` (guest RAM at a loud stop).
 
-Performance switches: `BEY_FRAME_LOG=FILE` writes one line per game
+Performance switches: `BEY_DET_SYNC=0` raises GPU draw-done / token
+interrupts when the renderer reports them instead of at the emulated point
+that published them (faster, but replays are no longer exact);
+`BEY_TRACE_VI=LO:HI` prints every VI register access in that field range;
+`BEY_FRAME_LOG=FILE` writes one line per game
 picture (field, monotonic ns, REL module, draws) for frame-time statistics;
 `BEY_TRACE_FIN=LO:HI` prints, for each field in that range, the GPU sync
 state (draw-done and token requests against completions, display copies
-with their source size); `BEY_PLACE=off` leaves thread placement to the
+with their source size and destination, the VI buffer registers); `BEY_PLACE=off` leaves thread placement to the
 scheduler; `BEY_HUGETEXT=0` / `BEY_HUGERAM=0` keep the core's code / guest
 RAM on 4 KiB pages (use `BEY_HUGETEXT=0` when profiling, so `perf` can name
 the core's functions).
@@ -294,6 +323,11 @@ Times from this repository's history (CST), from the first commit.
   and this game's battle needs about 390 MiB, so it decoded the same
   textures again every picture. Fixed in Eye of Providence itself and
   released as v0.1.2 (see "Changes made to Eye of Providence").
+- **12-18 ~05:00** — VI display interrupts fire on the half-line their HCT
+  selects: the game's 60 pictures a second all reach the screen (it showed
+  30 before). GPU draw-done and tokens are raised deterministically, so a
+  replay is exact. The overlay's host statistics match the renderer's layout
+  again (`gpu_wait` was dropped in the first performance commit).
 
 ## Changes made to Eye of Providence
 

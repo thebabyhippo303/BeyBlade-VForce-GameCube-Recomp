@@ -1,10 +1,39 @@
-# Status — 2026-12-18 (performance pass: 60 FPS in battle; EoP 0.1.2)
+# Status — 2026-12-18 (60 pictures on screen; deterministic GPU sync; EoP 0.1.2)
 
 A fight has been played natively: launch, collisions, both Bit-Beast attacks
 and a Sleep Out result, driven live with keys in the EoP window on the laptop
 (computer use, run `fight4`, direct host run of the current tree; pictures and
 the launch clip are kept in the work folder, not in this repo). This was a
 direct host run, not the launcher or a package, so it is not release proof.
+
+## Display, determinism and overlay fixes — 2026-12-18 (later)
+
+- VI display interrupts now fire on the half-line their HCT selects. The
+  SDK sets DI0 to line 263, second half (half-line 525, the first of the
+  odd field); the host fired it on 524, so both of a frame's buffer swaps
+  landed in the even field and the shown buffer changed only every few
+  fields. The game copies a full 640×448 picture every field into
+  alternating buffers; the screen now shows all of them: the overlay reads
+  60 FPS where it read 30 (BEY_TRACE_FIN shows one copy and one buffer swap
+  per field).
+- Deterministic GPU sync (on by default, `BEY_DET_SYNC=0` turns it off):
+  draw-done and token interrupts are raised at the emulated point where the
+  host published them, after the renderer executed them. Two replays of the
+  same route now give identical frame logs (13,762,341 draws each); without
+  it the same inputs ended the match differently. Cost: about 10–20% of the
+  uncapped average, none in the 1% lows.
+- Fixed: the host's copy of the overlay's `SagasHostStats` had lost the
+  `gpu_wait` field in the first performance commit (`7359883`), so the
+  overlay read the host's numbers 8 bytes off; restored and filled.
+- The recorded routes from before the VI fix no longer match the game's
+  timing. A route recorded live on the fixed host but before deterministic
+  sync (registration, hall, tournament, a battle against Mariam; in the
+  work folder, not in this repo) replays exactly under the sync, but its
+  battle stretch differs from what was played (Gimmick screens and
+  launches). Re-measured uncapped with it (README "Performance"); a route
+  recorded under the sync and a real-speed frame-time table are still to do.
+- Earlier "60 FPS at real speed" figures in this file counted rendered
+  pictures; until the VI fix only 30 a second reached the screen.
 
 ## Performance pass — 2026-12-18
 

@@ -128,6 +128,15 @@ C++ style, released here under GPL-3.0-only by the owner's leave:
 - The idea and shape of the idle-loop skip (`--idle`) and of placing the CPU
   thread on its own P-core with the renderer's threads on the E-cores; the
   code for both is this host's own.
+- The design of deterministic GPU sync (`det_sync`): the host counts the
+  draw-done and token requests it publishes, waits for the renderer to
+  execute them and raises them at the emulated point where they were
+  published, so a replay of the same inputs is exact. Written for this host.
+
+The VI display-interrupt half-line rule (an interrupt fires on the half-line
+its HCT selects, past the half-line width = the second half) follows the
+public description of the GameCube VI as implemented in Dolphin's
+`VideoInterface.cpp`; no Dolphin code is used.
 
 ## References consulted (not copied)
 
