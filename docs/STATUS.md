@@ -37,12 +37,14 @@ direct host run, not the launcher or a package, so it is not release proof.
   device-register accesses cost bus time, so polling loops see fine time.
 
 - REL modules: the game links `menu.rel` (module 5) at run time at
-  `0x8040BC40`, BSS `0x804740C0` (the same in every run). It is lifted as
-  its own core (`--rel-core 5:0x8040BC40:0x804740C0:GBTR05.so`); the kit's
-  link of the same bytes matches the live OSLink result byte for byte. The
-  host picks the core by PC through the SDK's module list (a module linked
-  anywhere else is a loud stop) and hands the Direct GX gather state across
-  modules.
+  `0x8040BC40`, BSS `0x804740C0`, and `battle.rel` (module 4) at the same
+  base, BSS `0x804489A0` (menu.rel is unloaded first); the same in every
+  run. Both are lifted into the one native core with the Nimbus Lifter's
+  `images` option (symbol prefixes `rel5_`, `rel4_`); the lifter's link of
+  the same bytes matches the live OSLink result byte for byte. The host
+  picks the image by PC through the SDK's module list
+  (`--rel-image ID:BASE:BSS:PREFIX`; a module linked anywhere else is a
+  loud stop) and hands the Direct GX gather state across images.
 - Longest run so far: 120 guest seconds without a stop, 227,910 typed
   draws, 754 disc reads, `fifo_bytes=0`.
 
@@ -52,9 +54,8 @@ direct host run, not the launcher or a package, so it is not release proof.
   intro movies (THP), title screen, New Game, memory-card message, BBA
   registration, the 3D BBA hall (walking with the stick), Free Battle
   menus, character select, VS screen, tournament preliminaries entrance.
-- `battle.rel` (module 4) links at `0x8040BC40`, BSS `0x804489A0` (menu.rel
-  is unloaded first); lifted as its own core, it runs 200 guest seconds of
-  the battle scene headless (1.16M typed draws, `fifo_bytes=0`).
+- The battle scene (`battle.rel`) ran 200 guest seconds headless (1.16M
+  typed draws, `fifo_bytes=0`).
 - Routes are recorded and replayed by field (`BEY_PAD_RECORD` /
   `BEY_PAD_REPLAY`); a replay reproduces a run exactly.
 
@@ -83,6 +84,26 @@ direct host run, not the launcher or a package, so it is not release proof.
   bar on the window feed), Bit-Beasts on both sides, Sleep Out results,
   then a consolation rematch; BP went 1000 → 1040.
 
+- Launcher and scripts (on the laptop, EoP 0.1.1 release library): the GTK
+  launcher shows disc / renderer / host / game ready with the disc's banner
+  as cover; PLAY starts the game through `scripts/run.sh` with the chosen
+  settings written to the renderer's `settings.ini` / `performance.ini`;
+  closing the game window shows "Game closed"; a failing start shows the
+  last log lines. `scripts/run.sh` with no arguments finds the staged disc
+  and the release library. The archive import unpacks the owner's 7z (named
+  .zip) and verifies the disc.
+- One core: `scripts/setup.sh` from an empty work folder and the owner's
+  original archive (EoP 0.1.1 download, host, disc import, Nimbus Lifter
+  `709d190`, one lift with `menu.rel` / `battle.rel` as images) finished
+  cleanly, and its `GBTE70.so` is byte-identical to a second lift
+  (`c9066406…`). The recorded tournament route replayed on it for 21,000
+  fields (350 guest seconds) through the hall, menus and a battle against
+  Goki (battle image `rel4_`, seen in the window) and stopped only at the
+  frame limit.
+- Performance overlay: EoP 0.1.1's overlay shows the host's numbers (FPS,
+  Speed, Max, CPU), seen in the window. Pacing holds 60 fields/s at speed
+  1.00 after startup stalls (the debt is no longer run off at full speed;
+  before, a run with `--seconds` was not paced at all).
 ## Current state
 
 Fights are playable from the tournament. The launch needs A pressed while
@@ -111,5 +132,8 @@ pad in one run (not investigated yet).
   surround fold, compressor and polyphase resampler are approximations:
   linear interpolation, clamp, S folded at half into L/R).
 - A won fight, Stadium Out / Crash Out results, the other modes.
-- Save → continue round trip with a player profile; pads beyond channel 0.
-- Linux/Windows/Android packaging, launcher flow, netplay.
+- Save → continue round trip with a player profile.
+- Controllers on channels 2-4: the host attaches them when EoP reports a
+  controller on that port; no second controller was connected to test it,
+  and no multiplayer mode has been played.
+- Windows/Android packaging, netplay.

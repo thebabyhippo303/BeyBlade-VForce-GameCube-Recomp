@@ -2,5 +2,11 @@
   "schema": 1,
   "target": "gc",
   "id": "GBTE70",
-  "options": { "gx_profile": "dgx.json" }
+  "options": {
+    "gx_profile": "dgx.json",
+    "images": [
+      {"member": "menu.rel", "profile": "rel-menu-profile.json", "prefix": "rel5_"},
+      {"member": "battle.rel", "profile": "rel-battle-profile.json", "prefix": "rel4_"}
+    ]
+  }
 }

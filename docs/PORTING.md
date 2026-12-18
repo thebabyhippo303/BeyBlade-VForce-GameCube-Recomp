@@ -24,9 +24,28 @@ gaps → first fight + saves). Rules that never bend here:
 - Disc: `GBTE70`, "Beyblade Super Tournament Battle", DOL offset
   `0x1ec00`, FST offset `0xd1900` size `586`, DOL entry `0x80003140`,
   DOL SHA-256 `a064c55d…94f0` (full hashes in `PROVENANCE.md`).
-- Lift: `nimbus-lift --target gc --input <iso> --out <work>/ppc --compile`
-  → 2,345 functions, compiled module. Unsupported reached instructions
-  would fail the lift; this title lifted clean.
+- Lift: `nimbus-lift --profile lift/lift-profile.json --input <iso> --out
+  <work>/ppc --compile` (`scripts/make_core.sh`) → one module: `main.dol`
+  (2,345 functions) plus `menu.rel` (533) and `battle.rel` (377) as
+  `images`. Unsupported reached instructions would fail the lift; this
+  title lifted clean.
+
+## REL modules in one core
+
+The game links two REL modules at run time, both at `0x8040BC40`:
+`menu.rel` (module 5, BSS `0x804740C0`) and `battle.rel` (module 4, BSS
+`0x804489A0`). The Nimbus Lifter's `images` option takes them from the
+disc by name, lifts each for that base and BSS (`rel_base`, `rel_bss`; the
+result matches a live OSLink of the same bytes) and links them into the main
+`.so` with every symbol they define prefixed (`rel5_`, `rel4_`), so the two
+images at one address coexist. The host loads them with `--rel-image
+ID:BASE:BSS:PREFIX`, picks the image by PC through the SDK's module list
+(`0x800030C8`), stops loudly on a module linked anywhere else, and hands the
+Direct GX gather state across images. The REL draws open through the DOL's
+`GXBegin` (`GXBegin_external` in `lift/dgx-rel.json`); this title's
+`GXBegin` keeps the vertex count in `r31` (`GXBegin_count_reg` in
+`lift/dgx.json`). These options are part of the lifter; this repository
+carries no kit patch.
 
 ## What the host implements (host/gc_host.cpp)
 
@@ -47,7 +66,9 @@ gap list is hardware, the `0xC00` handler, and DSP microcode:
   RAM-FIFO (CP) bytes flushed at sync/present points.
 - **SI**: COMCSR start-bit transfers (channel in bits 2–1, command in the
   SI buffer at `0xCC006480`): pad ID, pad report (channel 0 = renderer
-  window input, centred sticks, no buttons by default), origin data;
+  window input: keyboard and the first controller, both sticks and
+  triggers; channels 1-3 answer while EoP reports a controller on that
+  port, `error == 0` in its input callback), origin data;
   NOREP/COMERR for absent channels; polling via the `0x30` poll register
   (channel enables + interval) writing reports into per-channel slots and
   raising RDST.
@@ -76,6 +97,15 @@ gap list is hardware, the `0xC00` handler, and DSP microcode:
 - **SPR/time**: DEC one-shot timer, HID0/HID2/L2CR/BATs/SPRG backing
   store, PVR `0x00083214`, timebase and decrementer at CPU/12 (bus/4), idle-loop time
   skip to the next scheduled event.
+- **Pacing and the overlay**: guest time is paced to wall time unless
+  `--uncapped` or `--frames` is given (a `--seconds` limit still paces).
+  The pacing origin moves when the guest falls more than 100 ms behind
+  (startup, shader builds), so a stall is not run off at full speed later.
+  Once a wall second the host hands EoP's performance overlay its numbers
+  (`sagas_gx_graphics_metrics`, `sagas_gx_host_stats`,
+  `sagas_gx_graphics_max_speed`): FPS = presented fields with new draws
+  (game frames, not fields), speed = emulated / wall time, CPU = the share
+  of the second not spent pacing, Max = speed / CPU share.
 - **Vector stubs** (`0x500`/`0x900`/`0xC00`/…): a bounded runner executes
   only the SDK stub forms (SPRG save/restore, MSR moves, loads/stores,
   ori/andi, rotates, compares, branches, `mfcr`/`mcrfs`, sync/isync,

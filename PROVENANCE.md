@@ -14,18 +14,29 @@ this repository (see `.gitignore`); they live in the per-user work folder
 - Extracted `main.dol` SHA-256: `a064c55d3f1f043c2fbe4fbcb5661243bcc357cdbfa2134926469790d79794f0`
 - DOL entry `0x80003140`; disc FST offset `0xd1900`, size `586`
 
-## Lift (pinned kit)
+## Lift (pinned Nimbus Lifter)
 
-- Nimbus Lifter Kit 07, commit `adb48c039193a2c6a28f7df4abcf53e9278c8f44`
-  (the pinned tree named in `TNRP-Agent-References.md`):
-  https://github.com/thebabyhippo303/Nimbus-Lifter/tree/adb48c039193a2c6a28f7df4abcf53e9278c8f44
-- Command: `nimbus-lift --target gc --input <disc.iso> --out <work>/ppc --compile --jobs 4`
-- Result (2026-12-17, this machine): **2,345 guest functions**, status
-  `compiled`, module `native/19B532.so` SHA-256
-  `d4b485eb8908ad7928590958b074535d5dff52cef49fcebcc4fdd1270b07d57a`,
-  source manifest SHA-256
-  `38f6c3d6bb9a2ac318a4ee8ba70292e805afc79d94a29045ab13dc17bb4cbee7`.
-  `gameplay_verified: false` in `result.json`, as the lifter reports.
+- Nimbus Lifter (Kit 07), commit `709d190520b044e1b854244da6dfda9199e1de8b`
+  (pinned by `scripts/make_core.sh`):
+  https://github.com/thebabyhippo303/Nimbus-Lifter/tree/709d190520b044e1b854244da6dfda9199e1de8b
+  This commit added what the port needs to the lifter itself: the `images`
+  option (several images in one native module), `rel_bss`,
+  `GXBegin_count_reg` / `GXBegin_external` and vertex bytes joining an open
+  draw. Earlier, this repository carried those as a patch to Kit 07
+  (`adb48c0`); the generated source is the same, the digests below match
+  the separate lifts made with the patch.
+- Command: `nimbus-lift --profile lift/lift-profile.json --input <disc.iso>
+  --out <work>/ppc --compile --jobs 4` (`scripts/make_core.sh`)
+- Result (2026-12-18, this machine): status `compiled`, one module
+  `native/GBTE70.so` SHA-256 `c9066406ed28428e3f5591e425fb051b2fe25fcba1815f4b2ce6810324171530`.
+  - main `GBTE70` = `main.dol`: 2345 guest functions, SHA-256
+    `a064c55d3f1f043c2fbe4fbcb5661243bcc357cdbfa2134926469790d79794f0`, source manifest `da5428944eb94d23eab9969c3c76d01982c2cad14048474d947d323e43b3a8f6`
+  - `rel5_` GBTR05 = `menu.rel`: 533 guest functions,
+    input SHA-256 `87cbad7b99885914c42998dc72d08e43457aebfd823c4e0aad006b7aa31aacf9`, source manifest `85c30c262d370a9d962b693d4081e38b89cc39d76cff8e0dba3d3d82c2d19264`
+  - `rel4_` GBTR04 = `battle.rel`: 377 guest functions,
+    input SHA-256 `a9b33d3f85039a4ec53e0dd11934a0ec00e60a4fe17f5d78e48ff3f4612dc12c`, source manifest `46a7d253c35f4c03fb004a9094de1d68df8701dda44a090a76c7cd52c4757217`
+  `gameplay_verified: false` in `result.json`, as the lifter reports
+  (gameplay is verified by playing, see `docs/STATUS.md`).
 - The generated source tree and `.so` stay in the work folder. They are
   derived from the copyrighted game binary and are never committed here.
 
@@ -62,8 +73,25 @@ this repository (see `.gitignore`); they live in the per-user work folder
   game's register traffic (loud-stop logging first); the SDK vector-stub
   patterns and the PPCSync `sagas_sc_hle` in-place handling follow the
   TNRP textbook route. No emulator code is included or used at run time.
+- `host/gc_ax.cpp`, `host/gc_ax.h`: the AX DSP microcode's frame work,
+  written for this port (GPLv3) from the CPU side of the command lists: the
+  public GameCube SDK reconstruction (doldecomp `dolsdk2004`: `AXCL.c`,
+  `AXOut.c`, `AXVPB.c`, `AXAux.c`, `ax.h`) and the public MusyX runtime
+  (AxioDL `musyx`, CC0: `hw_dspctrl.c`, `dspvoice.h`). The parameter-block
+  size of this game's SDK (0xEC) was read from the sizes of `__AXPB` and
+  `__AXVPB` in the disc's own `main.elf` symbols. No DSP or emulator code was
+  used.
 - `CMakeLists.txt`, `scripts/`, `tests/smoke.sh`, `launcher/`, `docs/`:
-  new, GPLv3.
+  new, GPLv3. `docs/screenshots/` are captures of this port running.
+
+## Renderer release used by setup
+
+- Eye of Providence 0.1.1 Linux release
+  (https://github.com/thebabyhippo303/eye-of-providence/releases/tag/v0.1.1,
+  tag commit `c34353e9d61a62b6a7b4380a5be9a3b370538563`), tarball
+  `eye-of-providence-0.1.1-linux-x86_64.tar.gz` SHA-256
+  `d703e2a9f65155673cbf46b8e974e9b148b6e47befb47478c235013dc402956d`
+  (pinned in `scripts/build_eop.sh`; matches the release's `SHA256SUMS`).
 
 ## References consulted (not copied)
 

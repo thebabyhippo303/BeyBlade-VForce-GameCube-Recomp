@@ -100,7 +100,8 @@ u32 flipper_block(u32 addr) {
 
 struct Options {
     std::string core;      // lifted module .so (required)
-    std::vector<std::string> rel_cores; // ID:BASE:BSS:PATH, one lifted core per REL module
+    std::vector<std::string> rel_cores;  // ID:BASE:BSS:PATH, one lifted core per REL module
+    std::vector<std::string> rel_images; // ID:BASE:BSS:PREFIX, a REL image inside the main core (Kit 07 images)
     std::string disc;      // disc image or bare .dol (required)
     std::string eop;       // Eye of Providence library (required, no fallback)
     std::string eop_dir;   // session output directory
@@ -130,6 +131,7 @@ Options parse_options(int argc, char** argv) {
         };
         if (a == "--core") o.core = need("--core");
         else if (a == "--rel-core") o.rel_cores.push_back(need("--rel-core"));
+        else if (a == "--rel-image") o.rel_images.push_back(need("--rel-image"));
         else if (a == "--disc") o.disc = need("--disc");
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
@@ -149,6 +151,8 @@ Options parse_options(int argc, char** argv) {
             std::printf(
                 "beyblade-gc --core MODULE.so --disc GAME.iso --eop LIBSAGAS.so [options]\n"
                 "  --eop-dir DIR     EoP session output directory (default eop-session)\n"
+                "  --rel-core ID:BASE:BSS:PATH    a REL module's lifted core in its own file\n"
+                "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (Kit 07 images, e.g. rel5_)\n"
                 "  --save-dir DIR    memory-card folder (default saves)\n"
                 "  --card-a FILE     slot A memory-card image (default <save-dir>/GBTE70-A.raw)\n"
                 "  --frames N        stop after N video fields\n"
@@ -183,6 +187,13 @@ struct SagasLivePad {
     int32_t error;
 };
 typedef void (*SagasLiveInput)(const SagasLivePad*);
+// Host statistics for the renderer's performance overlay (sagas_gx_host_stats).
+struct SagasHostStats {
+    double emu_seconds, speed, cpu_busy, gpu_wait, idle_skip;
+    char scene[96];
+    unsigned long long field;
+    int rec_segment;
+};
 
 class EopSession {
   public:
@@ -203,6 +214,10 @@ class EopSession {
         stream_sync_ = sym<void (*)(void*)>(lib_, "sagas_gx_stream_sync");
         set_input_ = sym<void (*)(void*, SagasLiveInput)>(lib_, "sagas_gx_graphics_set_input");
         frame_count_ = sym<void (*)(void*, unsigned long long)>(lib_, "sagas_gx_graphics_frame_count");
+        // Optional: the performance overlay's numbers (FPS, speed, CPU share).
+        metrics_ = reinterpret_cast<void (*)(void*, double, double, double)>(dlsym(lib_, "sagas_gx_graphics_metrics"));
+        host_stats_ = reinterpret_cast<void (*)(void*, const SagasHostStats*)>(dlsym(lib_, "sagas_gx_host_stats"));
+        max_speed_ = reinterpret_cast<void (*)(void*, double)>(dlsym(lib_, "sagas_gx_graphics_max_speed"));
         audio_push_ = reinterpret_cast<void (*)(void*, int, const unsigned char*, unsigned, unsigned, unsigned, unsigned)>(
             dlsym(lib_, "sagas_gx_audio_push")); // may be absent in minimal builds; DTK then stays silent
         gx_ = graphics_open_(ram, ram_bytes, output_dir.c_str(), "vulkan");
@@ -272,6 +287,15 @@ class EopSession {
     }
     bool closed() const { return closed_(gx_) != 0; }
     void frame_count(u64 n) { frame_count_(gx_, n); }
+    void metrics(double fps, double vps, double speed) {
+        if (metrics_) metrics_(gx_, fps, vps, speed);
+    }
+    void host_stats(const SagasHostStats& st) {
+        if (host_stats_) host_stats_(gx_, &st);
+    }
+    void max_speed(double speed) {
+        if (max_speed_) max_speed_(gx_, speed);
+    }
     void gx_draw(uint32_t op, uint32_t count, const uint8_t* verts, uint32_t bytes) {
         if (stream_) bey::host_gx_put_draw(stream_, op, count, verts, bytes);
     }
@@ -339,6 +363,9 @@ class EopSession {
     void (*stream_sync_)(void*) = nullptr;
     void (*set_input_)(void*, SagasLiveInput) = nullptr;
     void (*frame_count_)(void*, unsigned long long) = nullptr;
+    void (*metrics_)(void*, double, double, double) = nullptr;
+    void (*host_stats_)(void*, const SagasHostStats*) = nullptr;
+    void (*max_speed_)(void*, double) = nullptr;
     void (*audio_push_)(void*, int, const unsigned char*, unsigned, unsigned, unsigned, unsigned) = nullptr;
 };
 
@@ -373,6 +400,7 @@ struct Core {
     std::string path;
     void* lib = nullptr;
     const NimbusModule* module = nullptr;
+    std::string prefix; // symbol prefix of an image inside a shared module ("rel5_"), "" for the main image
     bool is_rel = false;
     u32 rel_id = 0, rel_base = 0, rel_bss = 0;
     bool has_gx = false; // false: the module never writes the gather pipe (no Direct GX sites, no state)
@@ -384,6 +412,8 @@ struct Core {
     void (*spill)() = nullptr;       // nimbus_gx_spill: pending whole commands of a scope leave as records
 };
 constexpr unsigned kNgxScopeSlots = 16;
+// A symbol of one core: an image inside a shared module has its prefix on every symbol it defines.
+void* csym(const Core& c, const char* name) { return dlsym(c.lib, (c.prefix + name).c_str()); }
 constexpr u32 kGpBufBytes = 4096;
 
 struct Machine {
@@ -406,6 +436,10 @@ struct Machine {
 
     u64 now = 0;                 // guest cycles since entry
     u64 fields = 0;              // video fields presented
+    u64 xfb_flips = 0;           // game frames: presented fields with new draws
+    u64 draws_at_present = 0;
+    u64 idle_skipped = 0;        // guest cycles skipped by the idle-loop skip
+    double slept = 0;            // wall seconds spent pacing (sleeping)
     std::vector<Event> events;   // kept unsorted; scanned for the minimum
     bool quit = false;
     std::string stop_reason;
@@ -452,9 +486,16 @@ struct Machine {
 
     // SI pads.
     PadState pads[4];
-    std::atomic<u32> live_buttons{0};
-    std::atomic<s32> live_x{0}, live_y{0}, live_cx{0}, live_cy{0};
-    std::atomic<u32> live_l{0}, live_r{0};
+    // Live pad state per SI channel, from the renderer's input callback
+    // (keyboard and SDL controllers). Channel 0 is always attached; 1-3
+    // are attached while the renderer reports a controller on that port.
+    struct LivePad {
+        std::atomic<u32> buttons{0};
+        std::atomic<s32> x{0}, y{0}, cx{0}, cy{0};
+        std::atomic<u32> l{0}, r{0};
+        std::atomic<bool> connected{false};
+    };
+    LivePad live[4];
     u32 si_comcsr = 0; // full 32-bit COMCSR
     u32 si_poll_reg = 0;
     u32 si_sr = 0;
@@ -1152,6 +1193,9 @@ void vi_update_irq(Machine& m) {
 
 void vi_present(Machine& m) {
     gx_flush(m);
+    // A game frame is a presented field with new draws since the last one.
+    if (m.lift_draws != m.draws_at_present) ++m.xfb_flips;
+    m.draws_at_present = m.lift_draws;
     m.xfb_address = vi_xfb_top(m);
     if (m.xfb_address) m.eop.present(m.xfb_address);
     m.eop.frame_count(m.fields);
@@ -1166,11 +1210,11 @@ void si_update_irq(Machine& m) {
 
 void si_fill_pad_report(Machine& m, int ch, uint8_t* dst) {
     PadState pad = m.pads[ch];
-    if (ch == 0) {
-        pad.buttons = m.live_buttons.load();
-        pad.x = m.live_x.load(); pad.y = m.live_y.load();
-        pad.cx = m.live_cx.load(); pad.cy = m.live_cy.load();
-        pad.l = m.live_l.load(); pad.r = m.live_r.load();
+    {
+        pad.buttons = m.live[ch].buttons.load();
+        pad.x = m.live[ch].x.load(); pad.y = m.live[ch].y.load();
+        pad.cx = m.live[ch].cx.load(); pad.cy = m.live[ch].cy.load();
+        pad.l = m.live[ch].l.load(); pad.r = m.live[ch].r.load();
     }
     auto stick = [](int32_t v) { return uint8_t(std::clamp(v, -128, 127) + 128); };
     dst[0] = 0x09; dst[1] = 0x00; dst[2] = 0x00;
@@ -1185,9 +1229,10 @@ void si_fill_pad_report(Machine& m, int ch, uint8_t* dst) {
 }
 
 bool si_pad_present(const Machine& m, int ch) {
-    // Channel 0 carries the window pad. Channels 1-3 are empty until a
-    // virtual pad is attached (same state a real console boots with).
-    return ch == 0;
+    // Channel 0 carries the window pad (keyboard and the first
+    // controller). Channels 1-3 answer while the renderer reports a
+    // controller on that port, so a second controller is player 2.
+    return ch == 0 || (ch < 4 && m.live[ch].connected.load());
 }
 
 void si_transfer(Machine& m) {
@@ -1244,11 +1289,13 @@ void si_poll(Machine& m) {
         const u32 mode = (out >> 8) & 7u;
         if (mode != 3) m.loud_stop("SI poll in an analog mode other than 3", out);
         PadState pad = m.pads[ch];
+        {
+            pad.buttons = m.live[ch].buttons.load();
+            pad.x = m.live[ch].x.load(); pad.y = m.live[ch].y.load();
+            pad.cx = m.live[ch].cx.load(); pad.cy = m.live[ch].cy.load();
+            pad.l = m.live[ch].l.load(); pad.r = m.live[ch].r.load();
+        }
         if (ch == 0) {
-            pad.buttons = m.live_buttons.load();
-            pad.x = m.live_x.load(); pad.y = m.live_y.load();
-            pad.cx = m.live_cx.load(); pad.cy = m.live_cy.load();
-            pad.l = m.live_l.load(); pad.r = m.live_r.load();
             // Replay: BEY_PAD_REPLAY=FILE of "FIELD BUTTONS X Y" lines (as
             // BEY_PAD_RECORD writes them): the pad takes each line's state from
             // its field on. The run is deterministic, so a recorded route
@@ -2485,21 +2532,27 @@ void fire_events(Machine& m) {
 void live_input(const SagasLivePad* pad) {
     Machine& m = *g_machine;
     if (pad->port > 3) return;
-    if (std::getenv("BEY_TRACE_PAD") && pad->port != 0 && pad->buttons)
-        std::fprintf(stderr, "[pad] port %u buttons %04x (no controller on that channel yet)\n", pad->port, pad->buttons);
-    if (pad->port != 0) return; // channels 1-3 have no controller attached yet
+    Machine::LivePad& lp = m.live[pad->port];
+    // Ports 1-3: attached while a controller is there (error 0 = PAD_ERR_NONE).
+    if (pad->port != 0) {
+        const bool now = pad->error == 0;
+        if (now != lp.connected.load())
+            std::fprintf(stderr, "beyblade-gc: controller %s on port %u\n", now ? "attached" : "detached", pad->port + 1);
+        lp.connected.store(now);
+        if (!now) return;
+    }
     // Renderer window buttons use the SagasLivePad mask, which matches
     // the GC pad report bits used by si_execute.
-    if (std::getenv("BEY_TRACE_PAD") && pad->buttons != m.live_buttons.load())
+    if (std::getenv("BEY_TRACE_PAD") && pad->buttons != lp.buttons.load())
         std::fprintf(stderr, "[pad] port %u buttons %04x stick %d,%d field %llu\n", pad->port, pad->buttons, pad->x, pad->y,
                      (unsigned long long)m.fields);
-    m.live_buttons.store(pad->buttons);
-    m.live_x.store(pad->x);
-    m.live_y.store(pad->y);
-    m.live_cx.store(pad->cx);
-    m.live_cy.store(pad->cy);
-    m.live_l.store(pad->l);
-    m.live_r.store(pad->r);
+    lp.buttons.store(pad->buttons);
+    lp.x.store(pad->x);
+    lp.y.store(pad->y);
+    lp.cx.store(pad->cx);
+    lp.cy.store(pad->cy);
+    lp.l.store(pad->l);
+    lp.r.store(pad->r);
 }
 
 // --------------------------------------------------------------- setup
@@ -2536,12 +2589,13 @@ bool card_load(Machine& m, const std::string& path) {
 }
 
 // ------------------------------------------------------------ cores
-Core load_core(const std::string& path) {
+Core load_core(const std::string& path, const std::string& prefix = "") {
     Core c;
     c.path = path;
+    c.prefix = prefix;
     c.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!c.lib) die(std::string("cannot load lifted core: ") + dlerror());
-    c.module = sym<const NimbusModule* (*)()>(c.lib, "nimbus_get_module")();
+    c.module = sym<const NimbusModule* (*)()>(c.lib, (prefix + "nimbus_get_module").c_str())();
     if (!c.module || c.module->module_version != 3 || c.module->state_version != 4 ||
         c.module->state_bytes != u32(offsetof(NimbusCPU, ram_write_counter)) || !c.module->execute || !c.module->restore)
         die("lifted core module descriptor does not match the pinned Kit 07 ABI (version 3/4, this state size): " + path);
@@ -2550,12 +2604,12 @@ Core load_core(const std::string& path) {
 
 // Settings every core needs, whatever module it holds.
 void wire_core_common(Machine& m, Core& c) {
-    if (int* fp_fast = reinterpret_cast<int*>(dlsym(c.lib, "sagas_fp_fast"))) *fp_fast = 1;
-    if (auto set_fp = reinterpret_cast<void (*)(int)>(dlsym(c.lib, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
+    if (int* fp_fast = reinterpret_cast<int*>(csym(c, "sagas_fp_fast"))) *fp_fast = 1;
+    if (auto set_fp = reinterpret_cast<void (*)(int)>(csym(c, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
     using ScHleFn = int (*)(NimbusCPU*, u32);
-    if (ScHleFn* slot = reinterpret_cast<ScHleFn*>(dlsym(c.lib, "sagas_sc_hle")))
+    if (ScHleFn* slot = reinterpret_cast<ScHleFn*>(csym(c, "sagas_sc_hle")))
         *slot = reinterpret_cast<ScHleFn>(&sc_hle_handler);
-    const u64* base = sym<const u64*>(c.lib, "sagas_fixed_ram_base");
+    const u64* base = sym<const u64*>(c.lib, (c.prefix + "sagas_fixed_ram_base").c_str());
     if (uintptr_t(*base) != uintptr_t(m.ram))
         die("lifted cores disagree on the fixed guest-RAM window: " + c.path);
 }
@@ -2565,33 +2619,33 @@ void wire_core_gx(Machine& m, Core& c) {
     // hooks and has none of their symbols; it never owns the gather state.
     // Its gp_direct stays 0, so a stray gather-pipe store would reach the
     // host's raw-FIFO loud stop rather than an unused buffer.
-    if (c.is_rel && !dlsym(c.lib, "nimbus_gx_stream")) {
+    if (c.is_rel && !csym(c, "nimbus_gx_stream")) {
         c.has_gx = false;
-        if (int* d = reinterpret_cast<int*>(dlsym(c.lib, "sagas_gp_direct"))) *d = 0;
+        if (int* d = reinterpret_cast<int*>(csym(c, "sagas_gp_direct"))) *d = 0;
         return;
     }
     c.has_gx = true;
-    auto cs = reinterpret_cast<bey::NimbusGxStream**>(dlsym(c.lib, "nimbus_gx_stream"));
-    auto ct = reinterpret_cast<const bey::NimbusGxApi**>(dlsym(c.lib, "nimbus_gx_table"));
-    auto lift_slot = reinterpret_cast<void (**)(int)>(dlsym(c.lib, "nimbus_gx_lift"));
-    int* gp_direct = reinterpret_cast<int*>(dlsym(c.lib, "sagas_gp_direct"));
-    const unsigned* cap = reinterpret_cast<const unsigned*>(dlsym(c.lib, "sagas_gp_cap"));
-    c.gp_buf = reinterpret_cast<u8*>(dlsym(c.lib, "sagas_gp_buf"));
-    c.gp_n = reinterpret_cast<u32*>(dlsym(c.lib, "sagas_gp_n"));
-    c.tail_n = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_tail_n"));
-    c.draw_open = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_draw_open"));
-    c.draw_raw = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_draw_raw"));
-    c.last_slot = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_last_slot"));
-    c.tail_thread = reinterpret_cast<uint32_t*>(dlsym(c.lib, "nimbus_gx_tail_thread"));
-    c.scopes = reinterpret_cast<NgxSlot*>(dlsym(c.lib, "nimbus_gx_scopes"));
-    c.spill = reinterpret_cast<void (*)()>(dlsym(c.lib, "nimbus_gx_spill"));
+    auto cs = reinterpret_cast<bey::NimbusGxStream**>(csym(c, "nimbus_gx_stream"));
+    auto ct = reinterpret_cast<const bey::NimbusGxApi**>(csym(c, "nimbus_gx_table"));
+    auto lift_slot = reinterpret_cast<void (**)(int)>(csym(c, "nimbus_gx_lift"));
+    int* gp_direct = reinterpret_cast<int*>(csym(c, "sagas_gp_direct"));
+    const unsigned* cap = reinterpret_cast<const unsigned*>(csym(c, "sagas_gp_cap"));
+    c.gp_buf = reinterpret_cast<u8*>(csym(c, "sagas_gp_buf"));
+    c.gp_n = reinterpret_cast<u32*>(csym(c, "sagas_gp_n"));
+    c.tail_n = reinterpret_cast<unsigned*>(csym(c, "nimbus_gx_tail_n"));
+    c.draw_open = reinterpret_cast<unsigned*>(csym(c, "nimbus_gx_draw_open"));
+    c.draw_raw = reinterpret_cast<unsigned*>(csym(c, "nimbus_gx_draw_raw"));
+    c.last_slot = reinterpret_cast<unsigned*>(csym(c, "nimbus_gx_last_slot"));
+    c.tail_thread = reinterpret_cast<uint32_t*>(csym(c, "nimbus_gx_tail_thread"));
+    c.scopes = reinterpret_cast<NgxSlot*>(csym(c, "nimbus_gx_scopes"));
+    c.spill = reinterpret_cast<void (*)()>(csym(c, "nimbus_gx_spill"));
     if (!cs || !ct || !lift_slot || !gp_direct || !c.gp_buf || !c.gp_n || !c.tail_n || !c.draw_open || !c.draw_raw ||
         !c.last_slot || !c.tail_thread || !c.scopes)
         die("lifted core is missing Direct GX symbols (expected a gx_profile lift): " + c.path);
     if (cap && *cap != kGpBufBytes) die("lifted core has an unexpected gather buffer size: " + c.path);
     *cs = m.eop.gx_stream();
     *ct = m.eop.gx_api();
-    if (auto cur = reinterpret_cast<const volatile u32**>(dlsym(c.lib, "nimbus_gx_curthread")))
+    if (auto cur = reinterpret_cast<const volatile u32**>(csym(c, "nimbus_gx_curthread")))
         *cur = reinterpret_cast<const volatile u32*>(m.ram + 0xE4);
     *lift_slot = &host_gx_lift;
     *gp_direct = 1; // GX writes go through the core's gather-pipe buffer -> typed records
@@ -2704,6 +2758,19 @@ int main(int argc, char** argv) {
         c.rel_bss = u32(std::strtoul(spec.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 0));
         std::fprintf(stderr, "beyblade-gc: REL core %s: module %u at %08x (bss %08x), %u guest functions\n",
                      c.module->game, c.rel_id, c.rel_base, c.rel_bss, c.module->function_count);
+        m.cores.push_back(c);
+    }
+    for (const std::string& spec : opt.rel_images) { // ID:BASE:BSS:PREFIX, inside the main core's file
+        size_t p1 = spec.find(':'), p2 = spec.find(':', p1 + 1), p3 = spec.find(':', p2 + 1);
+        if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos || p3 + 1 >= spec.size())
+            die("--rel-image expects ID:BASE:BSS:PREFIX, got " + spec);
+        Core c = load_core(opt.core, spec.substr(p3 + 1));
+        c.is_rel = true;
+        c.rel_id = u32(std::strtoul(spec.substr(0, p1).c_str(), nullptr, 0));
+        c.rel_base = u32(std::strtoul(spec.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 0));
+        c.rel_bss = u32(std::strtoul(spec.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 0));
+        std::fprintf(stderr, "beyblade-gc: REL image %s (%s*): module %u at %08x (bss %08x), %u guest functions\n",
+                     c.module->game, c.prefix.c_str(), c.rel_id, c.rel_base, c.rel_bss, c.module->function_count);
         m.cores.push_back(c);
     }
     std::fprintf(stderr, "beyblade-gc: core %s entry %08x (%u guest functions)\n", m.module->game, m.module->entry,
@@ -2906,6 +2973,7 @@ int main(int argc, char** argv) {
                 // to an event the guest itself scheduled.
                 const u64 nxt = m.next_event_at();
                 if (nxt != UINT64_MAX && nxt > m.now && nxt - m.now < kVIFieldCycles * 2) {
+                    m.idle_skipped += nxt - m.now;
                     m.now = nxt;
                     m.cpu.timebase = m.tb_base + m.now / kTbRatio;
                 }
@@ -2916,13 +2984,52 @@ int main(int argc, char** argv) {
             last_pc = m.cpu.pc;
         }
 
-        if (!opt.uncapped && opt.frames == 0 && opt.max_seconds == 0) {
+        if (!opt.uncapped && opt.frames == 0) {
             // Pace wall time to guest time roughly; uncapped and
-            // frame-limited runs go flat out.
-            const auto wall = std::chrono::steady_clock::now() - wall_start;
-            const auto guest = std::chrono::milliseconds(u64(m.now * 1000 / kCpuHz));
-            if (guest > wall + std::chrono::milliseconds(2))
+            // frame-limited runs go flat out (a --seconds limit still paces).
+            // Paced against a moving origin: when the guest falls more than
+            // 100 ms behind (startup, shader builds), the debt is dropped
+            // instead of being run off at full speed.
+            static auto pace_wall = wall_start;
+            static u64 pace_now = 0;
+            auto wall = std::chrono::steady_clock::now() - pace_wall;
+            auto guest = std::chrono::milliseconds(u64((m.now - pace_now) * 1000 / kCpuHz));
+            if (wall > guest + std::chrono::milliseconds(100)) {
+                pace_wall = std::chrono::steady_clock::now();
+                pace_now = m.now;
+                wall = guest = {};
+            }
+            if (guest > wall + std::chrono::milliseconds(2)) {
                 std::this_thread::sleep_for(guest - wall);
+                m.slept += std::chrono::duration<double>(guest - wall).count();
+            }
+        }
+        {
+            // Once per wall second: the performance overlay's numbers.
+            static auto last_t = wall_start;
+            static u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
+            static double last_slept = 0;
+            const auto t = std::chrono::steady_clock::now();
+            const double dt = std::chrono::duration<double>(t - last_t).count();
+            if (dt >= 1.0) {
+                const double emu = double(m.now - last_now) / double(kCpuHz);
+                SagasHostStats st{};
+                st.emu_seconds = double(m.now) / double(kCpuHz);
+                st.speed = emu / dt;
+                st.cpu_busy = std::clamp(1.0 - (m.slept - last_slept) / dt, 0.0, 1.0);
+                st.idle_skip = m.now > last_now ? double(m.idle_skipped - last_skip) / double(m.now - last_now) : 0.0;
+                st.field = m.fields;
+                m.eop.metrics(double(m.xfb_flips - last_flips) / dt, double(m.fields - last_fields) / dt, st.speed);
+                m.eop.host_stats(st);
+                // Headroom: the speed the CPU thread could sustain unpaced.
+                if (st.cpu_busy > 0.01) m.eop.max_speed(st.speed / st.cpu_busy);
+                if (std::getenv("BEY_TRACE_PERF"))
+                    std::fprintf(stderr, "[perf] fps=%.1f vps=%.1f speed=%.3f cpu=%.2f idle=%.2f\n",
+                                 double(m.xfb_flips - last_flips) / dt, double(m.fields - last_fields) / dt, st.speed,
+                                 st.cpu_busy, st.idle_skip);
+                last_t = t; last_now = m.now; last_fields = m.fields; last_flips = m.xfb_flips;
+                last_skip = m.idle_skipped; last_slept = m.slept;
+            }
         }
     }
 
