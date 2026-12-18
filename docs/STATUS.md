@@ -6,6 +6,18 @@ and a Sleep Out result, driven live with keys in the EoP window on the laptop
 the launch clip are kept in the work folder, not in this repo). This was a
 direct host run, not the launcher or a package, so it is not release proof.
 
+## ARAM DMA direction — 2026-12-18 (found by the Super Mario Sunshine port)
+
+- The host took the ARAM DMA direction from bit 30 of the size register;
+  `ARStartDMA` writes it to bit 31 (0 = main memory to ARAM). Every upload
+  to ARAM therefore copied ARAM's contents over the game's buffer instead,
+  and ARAM never received the AX sample data. Fixed. Checked: smoke test
+  1,800 fields; a 21,000-field run without a stop.
+- The game's timing changes with it: the recorded deterministic route no
+  longer matches (in a replay the registration dialogue is still showing
+  where the route already pressed past it). It must be recorded again.
+- AX voices may now play real samples; nobody has listened yet.
+
 ## Display, determinism and overlay fixes — 2026-12-18 (later)
 
 - VI display interrupts now fire on the half-line their HCT selects. The

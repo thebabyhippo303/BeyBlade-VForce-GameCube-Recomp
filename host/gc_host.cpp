@@ -1769,8 +1769,10 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
         case 0x028: m.ar_cnt = (m.ar_cnt & 0xFFFF) | (u32(v) << 16); break;
         case 0x02A: {
             m.ar_cnt = (m.ar_cnt & 0xFFFF0000u) | (v & 0xFFE0);
+            // Bit 31 is the direction, as ARStartDMA writes it (type << 15 in
+            // the high half): 0 = ARAM_DIR_MRAM_TO_ARAM, 1 = ARAM_DIR_ARAM_TO_MRAM.
             const u32 count = m.ar_cnt & 0x7FFFFFFFu;
-            const bool to_aram = (m.ar_cnt & 0x40000000u) != 0;
+            const bool to_aram = (m.ar_cnt & 0x80000000u) == 0;
             uint8_t* main_ptr = m.ram_ptr(m.ar_mm, count);
             const u32 a = m.ar_ar & (u32(m.aram.size()) - 1);
             if (main_ptr && a + count <= m.aram.size()) {
