@@ -99,6 +99,7 @@ u32 flipper_block(u32 addr) {
 
 struct Options {
     std::string core;      // lifted module .so (required)
+    std::vector<std::string> rel_cores; // ID:BASE:BSS:PATH, one lifted core per REL module
     std::string disc;      // disc image or bare .dol (required)
     std::string eop;       // Eye of Providence library (required, no fallback)
     std::string eop_dir;   // session output directory
@@ -127,6 +128,7 @@ Options parse_options(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--core") o.core = need("--core");
+        else if (a == "--rel-core") o.rel_cores.push_back(need("--rel-core"));
         else if (a == "--disc") o.disc = need("--disc");
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
@@ -360,11 +362,34 @@ constexpr u32 kPadStart = 0x1000, kPadL = 0x0040, kPadR = 0x0080;
 constexpr u32 kPadUp = 0x0008, kPadDown = 0x0004, kPadLeft = 0x0002, kPadRight = 0x0001;
 constexpr u32 kPadZ = 0x0020;
 
+// One lifted module: the main executable, or a REL module linked at the
+// base (and BSS) it was lifted for. Each core has its own copy of the
+// Direct GX gather state; the host hands that state to the core that runs
+// next whenever execution crosses modules, so a draw opened in one module
+// (GXBegin in the DOL) is filled by another (vertex stores in a REL).
+struct NgxSlot { uint32_t thread, depth; };
+struct Core {
+    std::string path;
+    void* lib = nullptr;
+    const NimbusModule* module = nullptr;
+    bool is_rel = false;
+    u32 rel_id = 0, rel_base = 0, rel_bss = 0;
+    u8* gp_buf = nullptr;
+    u32* gp_n = nullptr;
+    unsigned *tail_n = nullptr, *draw_open = nullptr, *draw_raw = nullptr, *last_slot = nullptr;
+    uint32_t* tail_thread = nullptr;
+    NgxSlot* scopes = nullptr;
+};
+constexpr unsigned kNgxScopeSlots = 16;
+constexpr u32 kGpBufBytes = 4096;
+
 struct Machine {
     Options opt;
     bey::Disc disc;
     void* core_lib = nullptr;
     const NimbusModule* module = nullptr;
+    std::vector<Core> cores;      // [0] = main executable
+    size_t active_core = 0;       // the core whose gather state is current
     int (*execute)(NimbusCPU*, u32) = nullptr;
     void (*take_exception)(NimbusCPU*, u32, u32, u32, u32) = nullptr;
     u32 (*ppc_mfspr)(NimbusCPU*, u16, u32) = nullptr;
@@ -492,6 +517,10 @@ struct Machine {
     int di_trace_left = 0, si_trace_left = 0, dsp_trace_left = 0, exi_trace_left = 0;
 
     void schedule(EventKind kind, u64 at, u32 arg = 0) { events.push_back({at, kind, arg}); }
+    void cancel(EventKind kind) {
+        for (size_t i = 0; i < events.size();)
+            if (events[i].kind == kind) events.erase(events.begin() + long(i)); else ++i;
+    }
     u64 next_event_at() const {
         u64 best = UINT64_MAX;
         for (const Event& e : events) best = std::min(best, e.at);
@@ -851,8 +880,7 @@ void ai_rebase(Machine& m) {
 void ai_update_irq(Machine& m) { m.pi_set(Machine::PI_AI, (m.ai_ctrl & 0xC) == 0xC); }
 // AIINT fires when the counter reaches AIIT.
 void ai_schedule(Machine& m) {
-    for (size_t i = 0; i < m.events.size();)
-        if (m.events[i].kind == EV_AI_IT) m.events.erase(m.events.begin() + long(i)); else ++i;
+    m.cancel(EV_AI_IT);
     if (!ai_playing(m)) return;
     const u32 left = m.ai_it - m.ai_scnt_base;
     if (!left) return;
@@ -1470,10 +1498,15 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
         case 0x030: m.aid_start = (m.aid_start & 0xFFFF) | ((u32(v) & 0x3FF) << 16); break;
         case 0x032: m.aid_start = (m.aid_start & 0xFFFF0000u) | (v & 0xFFE0); break;
         case 0x036: {
+            // AI-DMA control: one buffer chain at a time. Stopping cancels
+            // it; starting (from stopped) begins a fresh buffer period.
             const bool was = (m.aid_ctrl & 0x8000) != 0;
             m.aid_ctrl = v;
             m.aid_left = u16(v & 0x7FFF);
-            if ((v & 0x8000) && !was) {
+            if (!(v & 0x8000)) {
+                m.cancel(EV_AI_DMA);
+            } else if (!was) {
+                m.cancel(EV_AI_DMA);
                 const u32 blocks = (v & 0x7FFF) ? (v & 0x7FFF) : 1;
                 const u64 period = u64(blocks) * 32 * kCpuHz / (4 * aid_rate(m)); // 32-byte blocks of 16-bit stereo
                 m.schedule(EV_AI_DMA, m.now + period);
@@ -2365,6 +2398,128 @@ bool card_load(Machine& m, const std::string& path) {
     return true;
 }
 
+// ------------------------------------------------------------ cores
+Core load_core(const std::string& path) {
+    Core c;
+    c.path = path;
+    c.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!c.lib) die(std::string("cannot load lifted core: ") + dlerror());
+    c.module = sym<const NimbusModule* (*)()>(c.lib, "nimbus_get_module")();
+    if (!c.module || c.module->module_version != 3 || c.module->state_version != 4 ||
+        c.module->state_bytes != u32(offsetof(NimbusCPU, ram_write_counter)) || !c.module->execute || !c.module->restore)
+        die("lifted core module descriptor does not match the pinned Kit 07 ABI (version 3/4, this state size): " + path);
+    return c;
+}
+
+// Settings every core needs, whatever module it holds.
+void wire_core_common(Machine& m, Core& c) {
+    if (int* fp_fast = reinterpret_cast<int*>(dlsym(c.lib, "sagas_fp_fast"))) *fp_fast = 1;
+    if (auto set_fp = reinterpret_cast<void (*)(int)>(dlsym(c.lib, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
+    using ScHleFn = int (*)(NimbusCPU*, u32);
+    if (ScHleFn* slot = reinterpret_cast<ScHleFn*>(dlsym(c.lib, "sagas_sc_hle")))
+        *slot = reinterpret_cast<ScHleFn>(&sc_hle_handler);
+    const u64* base = sym<const u64*>(c.lib, "sagas_fixed_ram_base");
+    if (uintptr_t(*base) != uintptr_t(m.ram))
+        die("lifted cores disagree on the fixed guest-RAM window: " + c.path);
+}
+
+void wire_core_gx(Machine& m, Core& c) {
+    auto cs = reinterpret_cast<bey::NimbusGxStream**>(dlsym(c.lib, "nimbus_gx_stream"));
+    auto ct = reinterpret_cast<const bey::NimbusGxApi**>(dlsym(c.lib, "nimbus_gx_table"));
+    auto lift_slot = reinterpret_cast<void (**)(int)>(dlsym(c.lib, "nimbus_gx_lift"));
+    int* gp_direct = reinterpret_cast<int*>(dlsym(c.lib, "sagas_gp_direct"));
+    const unsigned* cap = reinterpret_cast<const unsigned*>(dlsym(c.lib, "sagas_gp_cap"));
+    c.gp_buf = reinterpret_cast<u8*>(dlsym(c.lib, "sagas_gp_buf"));
+    c.gp_n = reinterpret_cast<u32*>(dlsym(c.lib, "sagas_gp_n"));
+    c.tail_n = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_tail_n"));
+    c.draw_open = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_draw_open"));
+    c.draw_raw = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_draw_raw"));
+    c.last_slot = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_last_slot"));
+    c.tail_thread = reinterpret_cast<uint32_t*>(dlsym(c.lib, "nimbus_gx_tail_thread"));
+    c.scopes = reinterpret_cast<NgxSlot*>(dlsym(c.lib, "nimbus_gx_scopes"));
+    if (!cs || !ct || !lift_slot || !gp_direct || !c.gp_buf || !c.gp_n || !c.tail_n || !c.draw_open || !c.draw_raw ||
+        !c.last_slot || !c.tail_thread || !c.scopes)
+        die("lifted core is missing Direct GX symbols (expected a gx_profile lift): " + c.path);
+    if (cap && *cap != kGpBufBytes) die("lifted core has an unexpected gather buffer size: " + c.path);
+    *cs = m.eop.gx_stream();
+    *ct = m.eop.gx_api();
+    if (auto cur = reinterpret_cast<const volatile u32**>(dlsym(c.lib, "nimbus_gx_curthread")))
+        *cur = reinterpret_cast<const volatile u32*>(m.ram + 0xE4);
+    *lift_slot = &host_gx_lift;
+    *gp_direct = 1; // GX writes go through the core's gather-pipe buffer -> typed records
+}
+
+// Make core `next` the owner of the gather state: its copy takes the
+// current one's (pending bytes, open/raw draw, scope slots), and the
+// host's lift callback reads that core's buffer from now on.
+void use_core_gx(Machine& m, size_t next) {
+    Core& to = m.cores[next];
+    if (next != m.active_core) {
+        const Core& from = m.cores[m.active_core];
+        const u32 n = *from.gp_n;
+        if (n > kGpBufBytes) m.loud_stop("gather buffer overrun at a module switch", n);
+        std::memcpy(to.gp_buf, from.gp_buf, n);
+        *to.gp_n = n;
+        *to.tail_n = *from.tail_n;
+        *to.draw_open = *from.draw_open;
+        *to.draw_raw = *from.draw_raw;
+        *to.last_slot = *from.last_slot;
+        *to.tail_thread = *from.tail_thread;
+        std::memcpy(to.scopes, from.scopes, sizeof(NgxSlot) * kNgxScopeSlots);
+        m.active_core = next;
+    }
+    m.gp_buf = to.gp_buf;
+    m.gp_n = to.gp_n;
+    m.gx_draw_open = to.draw_open;
+    m.gx_draw_raw = to.draw_raw;
+}
+
+// Which core runs guest code at pc: the main executable's text, or a REL
+// module the SDK has linked (OS module list at 0x800030C8) whose id, base
+// and BSS match a lifted REL core. Anything else is a loud stop.
+size_t core_for_pc(Machine& m, u32 pc) {
+    if (pc < 0x80000000u || (pc & 0x3FFFFFFFu) < 0x3000u) return 0; // vectors, real-mode aliases: main core
+    for (const auto& r : m.disc.text_ranges())
+        if (pc >= r.first && pc < r.second) return 0;
+    u32 mod = rd32be(m.ram + 0x30C8);
+    for (int guard = 0; mod >= 0x80000000u && mod < 0x81800000u && guard < 64; ++guard) {
+        const uint8_t* h = m.ram + (mod & 0x01FFFFFFu);
+        const u32 id = rd32be(h), count = rd32be(h + 0x0C), table = rd32be(h + 0x10);
+        if (table >= 0x80000000u && table + 8 * count <= 0x81800000u) {
+            const uint8_t* s = m.ram + (table & 0x01FFFFFFu);
+            bool here = false;
+            for (u32 i = 0; i < count; ++i) {
+                const u32 off = rd32be(s + 8 * i), size = rd32be(s + 8 * i + 4);
+                if (size && (off & 1) && pc >= (off & ~1u) && pc < (off & ~1u) + size) here = true;
+            }
+            // The core's BSS address must be one of the linked data sections.
+            auto has_section_at = [&](u32 addr) {
+                for (u32 i = 0; i < count; ++i)
+                    if (rd32be(s + 8 * i + 4) && (rd32be(s + 8 * i) & ~1u) == addr) return true;
+                return false;
+            };
+            if (here) {
+                for (size_t k = 1; k < m.cores.size(); ++k) {
+                    const Core& c = m.cores[k];
+                    if (c.rel_id != id) continue;
+                    if (c.rel_base != mod || (c.rel_bss && !has_section_at(c.rel_bss))) {
+                        char buf[200];
+                        std::snprintf(buf, sizeof buf, "REL module %u is linked at %08x, its core was lifted for %08x (bss %08x)",
+                                      id, mod, c.rel_base, c.rel_bss);
+                        m.loud_stop(buf, pc);
+                    }
+                    return k;
+                }
+                char buf[120];
+                std::snprintf(buf, sizeof buf, "REL module %u (linked at %08x) has no lifted core", id, mod);
+                m.loud_stop(buf, pc);
+            }
+        }
+        mod = rd32be(h + 4); // next
+    }
+    return 0; // not a known module: the main core answers (and stops loudly if it has no code there)
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2386,12 +2541,22 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "beyblade-gc: warning: disc id is %s, this port targets GBTE70\n",
                      m.disc.game_id().c_str());
 
-    m.core_lib = dlopen(opt.core.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!m.core_lib) die(std::string("cannot load lifted core: ") + dlerror());
-    m.module = sym<const NimbusModule* (*)()>(m.core_lib, "nimbus_get_module")();
-    if (!m.module || m.module->module_version != 3 || m.module->state_version != 4 ||
-        m.module->state_bytes != u32(offsetof(NimbusCPU, ram_write_counter)) || !m.module->execute || !m.module->restore)
-        die("lifted core module descriptor does not match the pinned Kit 07 ABI (version 3/4, this state size)");
+    m.cores.push_back(load_core(opt.core));
+    m.core_lib = m.cores[0].lib;
+    m.module = m.cores[0].module;
+    for (const std::string& spec : opt.rel_cores) { // ID:BASE:BSS:PATH
+        size_t p1 = spec.find(':'), p2 = spec.find(':', p1 + 1), p3 = spec.find(':', p2 + 1);
+        if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos)
+            die("--rel-core expects ID:BASE:BSS:PATH, got " + spec);
+        Core c = load_core(spec.substr(p3 + 1));
+        c.is_rel = true;
+        c.rel_id = u32(std::strtoul(spec.substr(0, p1).c_str(), nullptr, 0));
+        c.rel_base = u32(std::strtoul(spec.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 0));
+        c.rel_bss = u32(std::strtoul(spec.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 0));
+        std::fprintf(stderr, "beyblade-gc: REL core %s: module %u at %08x (bss %08x), %u guest functions\n",
+                     c.module->game, c.rel_id, c.rel_base, c.rel_bss, c.module->function_count);
+        m.cores.push_back(c);
+    }
     std::fprintf(stderr, "beyblade-gc: core %s entry %08x (%u guest functions)\n", m.module->game, m.module->entry,
                  m.module->function_count);
     m.execute = m.module->execute;
@@ -2400,12 +2565,6 @@ int main(int argc, char** argv) {
     m.ppc_mfspr = sym<decltype(m.ppc_mfspr)>(m.core_lib, "nimbus_ppc_mfspr");
     m.ppc_mtspr = sym<decltype(m.ppc_mtspr)>(m.core_lib, "nimbus_ppc_mtspr");
     m.ppc_rfi = sym<decltype(m.ppc_rfi)>(m.core_lib, "nimbus_ppc_rfi");
-    // Install the in-place PPCSync handler (recognized 0xC00 patterns only).
-    {
-        using ScHleFn = int (*)(NimbusCPU*, u32);
-        ScHleFn* slot = reinterpret_cast<ScHleFn*>(dlsym(m.core_lib, "sagas_sc_hle"));
-        if (slot) *slot = reinterpret_cast<ScHleFn>(&sc_hle_handler);
-    }
 
     // The portable (no-fastmem) runtime addresses guest RAM through a
     // fixed host window. Reserve it and put the DOL there.
@@ -2421,10 +2580,10 @@ int main(int argc, char** argv) {
     m.ram = m.cpu.ram;
     std::memset(m.ram, 0, kRamSize);
 
-    // Direct GX: the core's fast bodies (sagas_fp_fast) emit typed records;
-    // FP status-result bookkeeping uses the fast path (play mode).
-    if (int* fp_fast = reinterpret_cast<int*>(dlsym(m.core_lib, "sagas_fp_fast"))) *fp_fast = 1;
-    if (auto set_fp = reinterpret_cast<void (*)(int)>(dlsym(m.core_lib, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
+    // Every core: fast bodies on (they carry the Direct GX hooks), FP
+    // status-result bookkeeping on the fast path, the in-place PPCSync
+    // handler, and the same fixed guest-RAM window.
+    for (Core& c : m.cores) wire_core_common(m, c);
 
     if (!m.disc.load_dol_into(m.ram, error)) die(error.c_str());
     if (!m.disc.write_boot_info(m.ram, kRamSize, u32(m.aram.size()), error)) die(error.c_str());
@@ -2480,27 +2639,10 @@ int main(int argc, char** argv) {
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_input(live_input);
 
-    // Direct GX: give the lifted core the renderer's typed stream and the
+    // Direct GX: every lifted core gets the renderer's typed stream and the
     // open-draw lift callback. No FIFO byte path exists in this host.
-    {
-        auto cs = reinterpret_cast<bey::NimbusGxStream**>(dlsym(m.core_lib, "nimbus_gx_stream"));
-        auto ct = reinterpret_cast<const bey::NimbusGxApi**>(dlsym(m.core_lib, "nimbus_gx_table"));
-        if (!cs || !ct) die("lifted core has no Direct GX stream symbols (lift it with the gx_profile)");
-        *cs = m.eop.gx_stream();
-        *ct = m.eop.gx_api();
-        if (auto cur = reinterpret_cast<const volatile u32**>(dlsym(m.core_lib, "nimbus_gx_curthread")))
-            *cur = reinterpret_cast<const volatile u32*>(m.ram + 0xE4);
-        m.gp_buf = reinterpret_cast<u8*>(dlsym(m.core_lib, "sagas_gp_buf"));
-        m.gp_n = reinterpret_cast<u32*>(dlsym(m.core_lib, "sagas_gp_n"));
-        m.gx_draw_open = reinterpret_cast<unsigned*>(dlsym(m.core_lib, "nimbus_gx_draw_open"));
-        m.gx_draw_raw = reinterpret_cast<unsigned*>(dlsym(m.core_lib, "nimbus_gx_draw_raw"));
-        auto lift_slot = reinterpret_cast<void (**)(int)>(dlsym(m.core_lib, "nimbus_gx_lift"));
-        int* gp_direct = reinterpret_cast<int*>(dlsym(m.core_lib, "sagas_gp_direct"));
-        if (!m.gp_buf || !m.gp_n || !m.gx_draw_open || !lift_slot || !gp_direct)
-            die("lifted core is missing Direct GX symbols (expected a gx_profile lift)");
-        *lift_slot = &host_gx_lift;
-        *gp_direct = 1; // GX writes go through the core's gather-pipe buffer -> typed records
-    }
+    for (Core& c : m.cores) wire_core_gx(m, c);
+    use_core_gx(m, 0);
 
     // Pads start centred, no buttons (renderer window input arrives
     // through live_input).
@@ -2572,7 +2714,9 @@ int main(int argc, char** argv) {
             if (before_pc == wp && last_pc != wp)
                 std::fprintf(stderr, "[watchpc] pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x t=%.3f\n", u32(before_pc),
                              m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], double(m.now) / double(kCpuHz));
-        if (!m.execute(&m.cpu, m.cpu.pc)) {
+        const size_t ci = core_for_pc(m, m.cpu.pc);
+        use_core_gx(m, ci);
+        if (!m.cores[ci].module->execute(&m.cpu, m.cpu.pc)) {
             auto word_at = [&](u32 guest) -> u32 {
                 const uint8_t* q = m.ram_ptr(guest, 4);
                 return q ? rd32be(q) : 0xDEADBEEFu;
@@ -2584,6 +2728,12 @@ int main(int argc, char** argv) {
                           word_at(kRamBase + 0xC0u), word_at(kRamBase + 0x3000u), word_at(kRamBase + 0x3004u),
                           word_at(0x802A2CB0u), word_at(0x802A3090u), word_at(0x80036564u));
             m.dump_stack();
+            if (const char* dump = std::getenv("BEY_DUMP_RAM")) { // diagnostics: guest RAM at the stop
+                if (FILE* f = std::fopen(dump, "wb")) {
+                    std::fwrite(m.ram, 1, kRamSize, f);
+                    std::fclose(f);
+                }
+            }
             die(buf);
         }
         s64 consumed = budget - m.cpu.downcount;

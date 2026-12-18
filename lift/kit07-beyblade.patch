@@ -1,0 +1,191 @@
+--- a/tools/nimbus-lifter/lift.py
++++ b/tools/nimbus-lifter/lift.py
+@@ -172,6 +172,8 @@
+            '--batch', number(o.pop('batch',36),1,2048)]
+     if 'rel_base' in o:
+         cmd += ['--rel',p.input,'--rel-base',hex(number(o.pop('rel_base')))]
++        if 'rel_bss' in o:
++            cmd += ['--rel-bss',hex(number(o.pop('rel_bss')))]
+         for i,row in enumerate(array(o.pop('rel_imports',[]),'rel_imports')):
+             if not isinstance(row,dict) or set(row)!={'file','base'}:
+                 raise ValueError('each REL import requires file and base')
+--- a/tools/nimbus-lifter/powerpc_chain.py
++++ b/tools/nimbus-lifter/powerpc_chain.py
+@@ -43,7 +43,8 @@
+     reg, offset = array(spec['gxdata'],'gxdata')
+     if (not start<=begin<store<stop or type(reg) is not int or not 0<=reg<32 or
+             type(offset) is not int or not -32768<=offset<=32767 or
+-            not any(r.start==begin and store<r.end for r in regions)):
++            (spec.get('GXBegin_external') is not True and not any(r.start==begin and store<r.end for r in regions))):
++        # GXBegin_external: a module (a REL) whose draws open through the main executable's GXBegin
+         raise ValueError('graphics hook does not describe a lifted function')
+     # Only addresses and data registers are used. No symbol file is required.
+     return dict(gx_lib=[f'{start:08X}',f'{stop:08X}'],GXBegin=f'{begin:08X}',
+@@ -61,6 +62,7 @@
+     points = load_points(p)
+     mmio = p.pop_file('mmio_profile') if 'mmio_profile' in p.options else None
+     gx = p.pop_file('gx_profile') if 'gx_profile' in p.options else None
++    gx_external = bool(gx) and json.loads(Path(gx).read_text()).get('GXBegin_external') is True
+     p.checked()
+     with tempfile.TemporaryDirectory(prefix='.ppc-',dir=dst.parent) as tmp:
+         work = Path(tmp)
+@@ -120,7 +122,7 @@
+             run('dgx/mk_c18e.py',work/'gx',work/'records')
+             tree = work/'records'
+             sites=(tree/'DGX_SITES.tsv').read_text().splitlines()
+-            if sum('\tgxbegin-lift\t' in s for s in sites)!=1:
++            if sum('\tgxbegin-lift\t' in s for s in sites)!=(0 if gx_external else 1):
+                 raise ValueError('descriptor did not identify exactly one GXBegin header store')
+         # The same dc-site runtime delta is present in independent ports.
+         # Apply it only to the two support files, never to guest functions.
+--- a/tools/nimbus-lifter/profile_io.py
++++ b/tools/nimbus-lifter/profile_io.py
+@@ -10,7 +10,7 @@
+ TARGETS = ('gc', 'gba', 'psp', 'ps2')
+ ALLOWED = {
+     'gc': {'map', 'ranges', 'signatures', 'passes', 'budget', 'batch', 'threshold', 'yield_points', 'chain', 'mmio_profile', 'gx_profile',
+-           'rel_base','rel_imports'},
++           'rel_base','rel_bss','rel_imports'},
+     'gba': {'accepted', 'trace', 'entries', 'entries_file', 'code_ranges', 'ram_copies',
+             'lz77', 'ram_seed_check', 'rule_seeds', 'literal_entries', 'block_size', 'pointer_scan', 'infer_ram'},
+     'psp': {'seeds', 'imports', 'prx_base', 'overlay_region', 'overlay_format', 'overlays',
+--- a/tools/nimbus-lifter-gc/chain/dgx/mk_c18d.py
++++ b/tools/nimbus-lifter-gc/chain/dgx/mk_c18d.py
+@@ -38,6 +38,8 @@
+ ''' + ''.join('    ' + l + '\n' for l in SETARRAY_OLD.rstrip('\n').split('\n')) + '''                }
+ '''
+ MTX, NATIVES, SYM = {}, {}, {}
++def _gxreg(s):
++    return s
+ GX_LIB = tuple(int(x, 16) for x in _cfg('gx_lib', ['802DF000', '802E6200']))  # the GX SDK library's code (Sagas: GXInit 802DF5D8 ... GXSetGPMetric 802E60AC)
+ SCOPE_SKIP = {}  # (none: per-thread scope counts make sleeping calls safe)
+ def scoped(name):
+@@ -59,16 +61,16 @@
+ '''
+ # GXBegin (C6): the hooked header block's Direct GX branch opens the draw instead of passing its 3 bytes on
+ C6_FILE = 'func_%s.c' % _cfg('GXBegin', '802E2CA8')
+-C6_OLD = '''        // 802E2D54: sth     r30, -32768(r3)
++C6_OLD = _gxreg('''        // 802E2D54: sth     r30, -32768(r3)
+         {
+             u32 ea = r_G3 + (u32)(s32)(-32768);
+             const u16 cg_gp_value = PPC_BE16((u16)((u16)r_G30));
+             memcpy(cg_gp_dst + 1u, &cg_gp_value, 2u);
+         }
+         ngx_gp_block_cont(cg_gpb, 3u);
+-'''
++''')
+ C6_OLD = _ra(C6_OLD, '802E2D54', _cfg('GXBegin_sth', '802E2D54'))
+-C6_NEW = '''        // 802E2D54: sth     r30, -32768(r3)
++C6_NEW = _gxreg('''        // 802E2D54: sth     r30, -32768(r3)
+         {
+             u32 ea = r_G3 + (u32)(s32)(-32768);
+             const u16 cg_gp_value = PPC_BE16((u16)((u16)r_G30));
+@@ -85,11 +87,13 @@
+                                       mem_read32(ctx, ngx_gd + 28u + 4u * ngx_fm), mem_read32(ctx, ngx_gd + 60u + 4u * ngx_fm),
+                                       mem_read32(ctx, ngx_gd + 92u + 4u * ngx_fm)));
+         }
+-'''
++''')
+ C6_NEW = _ra(C6_NEW, '802E2D54', _cfg('GXBegin_sth', '802E2D54'))
+ if _CFG is not None:   # __GXData's small-data slot: (base register, offset) as the game's GXBegin loads it
+     C6_NEW = C6_NEW.replace('ctx->gpr[13] + (u32)(s32)(-23240)', 'ctx->gpr[%d] + (u32)(s32)(%d)' % tuple(_CFG['gxdata']))
+     C6_NEW = C6_NEW.replace('from __GXData (r13 - 23240)', 'from __GXData (r%d %+d)' % tuple(_CFG['gxdata']))
++C6_OLD_ALT = C6_OLD.replace('sth     r30', 'sth     r31').replace('r_G30', 'r_G31')
++C6_NEW_ALT = C6_NEW.replace('sth     r30', 'sth     r31').replace('r_G30', 'r_G31')
+ sites = []
+ skipped = []  # gpbatch blocks left on the byte path: (file, line, why)
+ # A block is hooked only when it starts a command: its first store writes a compile-time constant command opcode
+@@ -222,9 +226,14 @@
+             u = u.replace(SETARRAY_OLD, SETARRAY_NEW, 1)
+             sites.append((str(rel), line, 'gxsetarray-inline', 'CP A0+n / B0+n'))
+     if f.name == C6_FILE and rel.parts[0] == 'funcs':
+-        assert u.count(C6_OLD) == 1, (rel, 'GXBegin header block')
+-        sites.append((str(rel), u.count('\n', 0, u.index(C6_OLD)) + 1, 'gxbegin-lift', 'header opens the draw'))
+-        u = u.replace(C6_OLD, C6_NEW)
++        if u.count(C6_OLD) == 1:
++            sites.append((str(rel), u.count('\n', 0, u.index(C6_OLD)) + 1, 'gxbegin-lift', 'header opens the draw'))
++            u = u.replace(C6_OLD, C6_NEW)
++        elif u.count(C6_OLD_ALT) == 1:
++            sites.append((str(rel), u.count('\n', 0, u.index(C6_OLD_ALT)) + 1, 'gxbegin-lift', 'header opens the draw'))
++            u = u.replace(C6_OLD_ALT, C6_NEW_ALT)
++        else:
++            raise AssertionError((rel, 'GXBegin header block'))
+     if sc:
+         a, name, kind = sc
+         head = f'\nvoid func_{a}(CPUState* ctx) {{\n'
+--- a/tools/nimbus-lifter-gc/chain/interfaces/nimbus_hand_gx.h
++++ b/tools/nimbus-lifter-gc/chain/interfaces/nimbus_hand_gx.h
+@@ -196,6 +196,24 @@
+    that starts with an opcode's value, such as a 0 that reads as NOP): the block joins it and the joined bytes are
+    decoded together. */
+ static inline __attribute__((always_inline)) void ngx_gp_block(const unsigned char* b, unsigned n) {
++  if (__builtin_expect(nimbus_gx_draw_open != 0u, 0) && nimbus_gx_lift) {
++    /* GX allows no command between GXBegin and a draw's last vertex: while the open draw is incomplete these bytes
++       are its vertices, even when the block's first store is a constant (a vertex 0 reads as a NOP opcode). They join
++       the draw; a draw they complete leaves as one record, and the bytes past its end start the next command. */
++    if (sagas_gp_n > 4096u - n) nimbus_gx_lift(0);  /* no room: the draw's bytes so far go aside, it stays open */
++    __builtin_memcpy(sagas_gp_buf + sagas_gp_n, b, n);
++    sagas_gp_n += n;
++    nimbus_gx_tail_n = 0;
++    nimbus_gx_lift(2);
++    if (!nimbus_gx_draw_open && sagas_gp_n) {
++      unsigned char rest[4096];
++      const unsigned k = sagas_gp_n;
++      __builtin_memcpy(rest, sagas_gp_buf, k);
++      sagas_gp_n = 0;
++      ngx__decode(ngx_ready(), rest, k);
++    }
++    return;
++  }
+   if (sagas_gp_n && !nimbus_gx_draw_open && !nimbus_gx_draw_raw && ngx__depth()) {
+     NimbusGxStream* const s = nimbus_gx_stream;
+     ngx__decode_pending(s);
+--- a/tools/nimbus-lifter-gc/recomp/frontend/rel.py
++++ b/tools/nimbus-lifter-gc/recomp/frontend/rel.py
+@@ -29,7 +29,8 @@
+     def image(self):return Image(tuple(s for s in self.sections if s.data),self.prolog)
+ 
+ 
+-def load(data,base):
++def load(data,base,bss=None):
++    """bss: the address OSLink was given for the module's BSS (None: right after the image)."""
+     if len(data)<0x40:raise ValueError('truncated REL header')
+     identifier,_,_,count,table,_,_,version,bss_size,rel_offset,imports,import_size=struct.unpack_from('>12I',data)
+     header={1:0x40,2:0x48,3:0x4C}.get(version)
+@@ -50,7 +51,7 @@
+         else:
+             bss_total+=size
+             if bss_total>bss_size:raise ValueError('REL BSS sections exceed header size')
+-            address=align(extent,bss_align);extent=address+size
++            address=align(extent if bss is None else bss+bss_total-size,bss_align);extent=max(extent,address+size)
+             if extent>1<<32:raise ValueError('REL BSS address overflow')
+             body=bytes(size)
+         if executable and (address|size)&3:raise ValueError('unaligned REL code')
+--- a/tools/nimbus-lifter-gc/recomp/__main__.py
++++ b/tools/nimbus-lifter-gc/recomp/__main__.py
+@@ -41,7 +41,7 @@
+     raw=Path(args.dol or args.rel).read_bytes()
+     if args.rel:
+         if args.rel_base is None:raise ValueError('REL emission requires --rel-base')
+-        module=rel.load(raw,args.rel_base);peers=[];peer_hashes=[]
++        module=rel.load(raw,args.rel_base,args.rel_bss);peers=[];peer_hashes=[]
+         for entry in args.rel_import:
+             path,base=entry.rsplit('@',1);data=Path(path).read_bytes()
+             peers.append(rel.load(data,int(base,0)))
+@@ -50,7 +50,7 @@
+         image_identity={'format':'rel','sha256':digest(raw),'base':module.base,'id':module.identifier,
+                         'imports':sorted(peer_hashes,key=lambda p:p['id'])}
+     else:
+-        if args.rel_import or args.rel_base is not None:raise ValueError('REL placement options require --rel')
++        if args.rel_import or args.rel_base is not None or args.rel_bss is not None:raise ValueError('REL placement options require --rel')
+         image=dol.load(raw);image_identity={'format':'dol','sha256':digest(raw)}
+     discovery=None
+     if args.ranges:functions=ranges.read_ranges(Path(args.ranges).read_text())
+@@ -360,6 +360,7 @@
+     container=command.add_mutually_exclusive_group()
+     container.add_argument('--dol');container.add_argument('--rel')
+     command.add_argument('--rel-base',type=lambda v:int(v,0))
++    command.add_argument('--rel-bss',type=lambda v:int(v,0),default=None)
+     command.add_argument('--rel-import',action='append',default=[],metavar='FILE@BASE')
+     source=command.add_mutually_exclusive_group()
+     source.add_argument("--ranges");source.add_argument("--map")

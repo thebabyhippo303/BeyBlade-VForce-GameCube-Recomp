@@ -1,0 +1,13 @@
+{
+ "gx_lib": [
+  "8003D094",
+  "80045550"
+ ],
+ "GXBegin": "80040BF0",
+ "GXBegin_sth": "80040CC0",
+ "gxdata": [
+  2,
+  -32768
+ ],
+ "GXBegin_external": true
+}

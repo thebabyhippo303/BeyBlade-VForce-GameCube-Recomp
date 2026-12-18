@@ -1,4 +1,4 @@
-# Status — 2026-12-17 (boot bring-up, Direct GX)
+# Status — 2026-12-17 (boot bring-up, Direct GX, REL cores)
 
 Not playable yet. No gameplay frame has been shown and no fight has been
 reached. Everything below was observed in runs on the laptop with the EoP
@@ -34,18 +34,22 @@ window session; nothing here is menu/title proof.
 - Dispatch budget is bounded by the next event (≤4096 cycles), and
   device-register accesses cost bus time, so polling loops see fine time.
 
-## Current stop
+- REL modules: the game links `menu.rel` (module 5) at run time at
+  `0x8040BC40`, BSS `0x804740C0` (the same in every run). It is lifted as
+  its own core (`--rel-core 5:0x8040BC40:0x804740C0:GBTR05.so`); the kit's
+  link of the same bytes matches the live OSLink result byte for byte. The
+  host picks the core by PC through the SDK's module list (a module linked
+  anywhere else is a loud stop) and hands the Direct GX gather state across
+  modules.
+- Longest run so far: 120 guest seconds without a stop, 227,910 typed
+  draws, 754 disc reads, `fifo_bytes=0`.
 
-```
-beyblade-gc: incomplete Direct GX draw at a command boundary (detail=0000002b pc=80022034 …)
-```
+## Current state
 
-A 4-vertex quad (`0x87 00 04`, 10 bytes per vertex) opened by `GXBegin`
-at `0x80022030` is closed after 4 of its 40 vertex bytes. The game's next
-vertex store writes the constant 0, and the lifter's Direct GX pass treats
-a store block whose first value is a constant as the start of a new GX
-command (0 = NOP). That ends the open draw. Fix in progress: blocks that
-write while a draw is open must append to the draw.
+After about 100 guest seconds the draw rate drops to one per field and
+the main thread waits on a queue. Most likely a screen waiting for input,
+but it has not been looked at in the window yet, and no input has been
+sent. `battle.rel` (the fight) is not lifted yet.
 
 ## Not yet verified / not implemented
 

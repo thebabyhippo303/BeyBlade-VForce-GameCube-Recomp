@@ -26,18 +26,19 @@ if [ ! -x "$LIFTER/nimbus-lift" ]; then
 fi
 "$LIFTER/nimbus-lift" --verify >/dev/null
 
-# Direct GX for this title needs one change to the kit's GXBegin hook (the
-# vertex count register is r31 here, r30 in Sagas): apply it to a COPY of
-# the pinned kit and refresh that copy's checksum manifest.
-KIT="$WORK/kit07-dgx"
+# This title needs kit changes (lift/kit07-beyblade.patch): GXBegin's vertex
+# count is in r31 here (r30 in Sagas); vertex stores into an open draw stay
+# in the draw; REL modules take an explicit BSS address (rel_bss) and may
+# open draws through the main executable's GXBegin (GXBegin_external).
+# Apply them to a COPY of the pinned kit and refresh its checksum manifest.
+KIT="$WORK/kit07-beyblade"
 if [ ! -x "$KIT/nimbus-lift" ]; then
   rm -rf "$KIT" && cp -a "$LIFTER" "$KIT"
-  patch -d "$KIT" -p1 < "$REPO_ROOT/lift/kit07-dgx-gxbegin-countreg.patch"
-  (cd "$KIT" && f=tools/nimbus-lifter-gc/chain/dgx/mk_c18d.py &&
-   sed -i "s|^[0-9a-f]\{64\}  $f\$|$(sha256sum "$f" | cut -d' ' -f1)  $f|" SHA256SUMS)
+  patch -d "$KIT" -p1 < "$REPO_ROOT/lift/kit07-beyblade.patch"
+  python3 "$REPO_ROOT/scripts/refresh_kit_sums.py" "$KIT" "$REPO_ROOT/lift/kit07-beyblade.patch"
 fi
 "$KIT/nimbus-lift" --verify >/dev/null
-cp "$REPO_ROOT/lift/dgx.json" "$REPO_ROOT/lift/lift-profile.json" "$WORK/"
+cp "$REPO_ROOT"/lift/*.json "$WORK/"
 
 OUT="$WORK/ppc"
 if [ -e "$OUT" ]; then
@@ -55,3 +56,16 @@ print("make_core: lifted", r["metrics"]["functions"], "guest functions, module",
       r["module"], "sha256", r["module_sha256"][:16] + "...")
 print("make_core: core .so is at", r["module"], "inside the lift output (keep it outside the repo)")
 PY
+
+# REL modules: the game links them at run time (OSLink) at fixed heap
+# addresses; each is lifted for exactly that base and BSS (checked against a
+# live link of the same bytes) and loaded with --rel-core ID:BASE:BSS:PATH.
+python3 "$REPO_ROOT/scripts/disc_file.py" "$DISC" menu.rel "$WORK/menu.rel"
+REL_OUT="$WORK/ppc-menu"
+if [ -e "$REL_OUT" ]; then
+  echo "make_core: $REL_OUT already exists; remove it to relift" >&2
+  exit 1
+fi
+(cd "$WORK" && "$KIT/nimbus-lift" --profile "$WORK/rel-menu-profile.json" --input "$WORK/menu.rel" \
+   --out "$REL_OUT" --compile --jobs "${JOBS:-4}")
+echo "make_core: menu.rel core at $REL_OUT/native/GBTR05.so (--rel-core 5:0x8040BC40:0x804740C0:<path>)"

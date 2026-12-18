@@ -129,6 +129,7 @@ bool Disc::parse_dol(const uint8_t* dol, uint64_t dol_size, std::string& error) 
         return false;
     }
     sections_.clear();
+    text_ranges_.clear();
     const auto add_sections = [&](uint32_t offset_field, uint32_t count) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t off = be32(dol + offset_field + 4 * i);
@@ -139,6 +140,7 @@ bool Disc::parse_dol(const uint8_t* dol, uint64_t dol_size, std::string& error) 
         }
     };
     add_sections(0x00, 7);  // text sections
+    for (const Section& s : sections_) text_ranges_.push_back({s.load_address, s.load_address + s.length});
     add_sections(0x1C, 11); // data sections
     bss_address_ = be32(dol + 0xD8);
     bss_length_ = be32(dol + 0xDC);
