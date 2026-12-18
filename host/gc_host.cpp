@@ -380,6 +380,7 @@ struct Core {
     unsigned *tail_n = nullptr, *draw_open = nullptr, *draw_raw = nullptr, *last_slot = nullptr;
     uint32_t* tail_thread = nullptr;
     NgxSlot* scopes = nullptr;
+    void (*spill)() = nullptr;       // nimbus_gx_spill: pending whole commands of a scope leave as records
 };
 constexpr unsigned kNgxScopeSlots = 16;
 constexpr u32 kGpBufBytes = 4096;
@@ -735,8 +736,12 @@ u8 ipl_byte(Machine& m, u8 in) {
                 u8 flash_id[12];
                 u8 checksum = 0;
                 hashi_mc_flash_id(m.card.data(), flash_id, &checksum);
-                std::memcpy(m.sram + 0x10, flash_id, 12);
-                m.sram[0x1C] = checksum;
+                // SRAM (after the 4-byte RTC): OSSram is 0x14 bytes, then
+                // OSSramEx: flashID[slot A] at +0x00, flashIDCheckSum[slot A]
+                // at +0x26. The SDK's card check (VerifyID) compares both
+                // with the card's ID block.
+                std::memcpy(m.sram + 4 + 0x14, flash_id, 12);
+                m.sram[4 + 0x14 + 0x26] = checksum;
             }
         }
         return 0xFF;
@@ -1078,6 +1083,27 @@ void host_gx_lift(int mode) {
     }
 }
 
+// A gather-pipe store the core could not append (its buffer was full):
+// make room the way the core's own blocks do, then append, so the bytes
+// stay in the typed pipeline. An open draw's bytes so far are set aside
+// (the draw stays open and leaves as one record); inside a GX scope the
+// pending whole commands leave as records. Anything else would need a
+// FIFO byte path, which this port does not have: loud stop.
+void gp_host_store(Machine& m, u64 value, u8 size) {
+    if (!m.gp_buf || !m.gp_n) m.loud_stop("gather-pipe store before Direct GX was wired", u32(value));
+    if (*m.gp_n + size > kGpBufBytes) {
+        if (m.gx_draw_open && *m.gx_draw_open) {
+            host_gx_lift(0);
+        } else {
+            const Core& c = m.cores[m.active_core];
+            if (c.spill) c.spill();
+        }
+    }
+    if (*m.gp_n + size > kGpBufBytes)
+        m.loud_stop("gather buffer full outside an open draw or GX scope (no FIFO path)", *m.gp_n);
+    for (int i = int(size) - 1; i >= 0; --i) m.gp_buf[(*m.gp_n)++] = u8(value >> (8 * i));
+}
+
 void gx_flush(Machine& m) {
     host_gx_lift(0);
     m.eop.publish();
@@ -1298,6 +1324,7 @@ void pe_poll(Machine& m) {
 }
 
 u16 mmio_read16(Machine& m, u32 addr); // fwd
+void gp_host_store(Machine& m, u64 value, u8 size); // fwd
 void mmio_write16(Machine& m, u32 addr, u16 v); // fwd
 
 u64 mmio_read(Machine& m, u32 addr, u8 size) {
@@ -1317,8 +1344,9 @@ u64 mmio_read(Machine& m, u32 addr, u8 size) {
 void mmio_write(Machine& m, u32 addr, u64 value, u8 size) {
     addr &= 0xFFFFu;
     m.trace_mmio_access(kMmioBase + addr, true, value, size);
-    if (flipper_block(addr) == 0x8000u) { // GP gather pipe: Direct GX must have typed every GX store
-        m.loud_stop("raw GX FIFO write reached the host (Direct GX missed it)", addr);
+    if (flipper_block(addr) == 0x8000u) { // GP gather pipe: the core's buffer was full
+        gp_host_store(m, value, size);
+        return;
     }
     if (size == 1) {
         const u16 cur = mmio_read16(m, addr & ~1u);
@@ -1806,8 +1834,9 @@ void mmio_write32(Machine& m, u32 addr, u32 v) {
         }
         return;
     }
-    if (page == 0x8000) { // GP gather pipe: Direct GX must have typed every GX store
-        m.loud_stop("raw GX FIFO write reached the host (Direct GX missed it)", addr);
+    if (page == 0x8000) { // GP gather pipe: the core's buffer was full
+        gp_host_store(m, v, 4);
+        return;
     }
     mmio_write16(m, addr, u16(v >> 16));
     mmio_write16(m, addr + 2, u16(v));
@@ -2524,6 +2553,7 @@ void wire_core_gx(Machine& m, Core& c) {
     c.last_slot = reinterpret_cast<unsigned*>(dlsym(c.lib, "nimbus_gx_last_slot"));
     c.tail_thread = reinterpret_cast<uint32_t*>(dlsym(c.lib, "nimbus_gx_tail_thread"));
     c.scopes = reinterpret_cast<NgxSlot*>(dlsym(c.lib, "nimbus_gx_scopes"));
+    c.spill = reinterpret_cast<void (*)()>(dlsym(c.lib, "nimbus_gx_spill"));
     if (!cs || !ct || !lift_slot || !gp_direct || !c.gp_buf || !c.gp_n || !c.tail_n || !c.draw_open || !c.draw_raw ||
         !c.last_slot || !c.tail_thread || !c.scopes)
         die("lifted core is missing Direct GX symbols (expected a gx_profile lift): " + c.path);

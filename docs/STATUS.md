@@ -44,12 +44,29 @@ window session; nothing here is menu/title proof.
 - Longest run so far: 120 guest seconds without a stop, 227,910 typed
   draws, 754 disc reads, `fifo_bytes=0`.
 
+- Input: SI poll reports in the channel input buffers every field; the
+  EoP window drives the game (Start skips the intro movies, A selects).
+- Seen in the EoP window on the laptop (computer use): Atari / d-rights
+  intro movies (THP), title screen, New Game, memory-card message, BBA
+  registration, the 3D BBA hall (walking with the stick), Free Battle
+  menus, character select, VS screen, tournament preliminaries entrance.
+- `battle.rel` (module 4) links at `0x8040BC40`, BSS `0x804489A0` (menu.rel
+  is unloaded first); lifted as its own core, it runs 200 guest seconds of
+  the battle scene headless (1.16M typed draws, `fifo_bytes=0`).
+- Routes are recorded and replayed by field (`BEY_PAD_RECORD` /
+  `BEY_PAD_REPLAY`); a replay reproduces a run exactly.
+
 ## Current state
 
-After about 100 guest seconds the draw rate drops to one per field and
-the main thread waits on a queue. Most likely a screen waiting for input,
-but it has not been looked at in the window yet, and no input has been
-sent. `battle.rel` (the fight) is not lifted yet.
+The fight itself has not yet been played and watched in the window. The
+Free Battle VS screen stopped reading the pad in one run (not
+investigated yet; the tournament route reaches the battle).
+
+## Known faults
+
+- The freshly formatted card image is reported as "damaged" by the game
+  (Hashi gc-dev format vs this SDK's card check); saving is not possible yet.
+- Stick Y was inverted until commit after fec94fa (fixed).
 
 ## Not yet verified / not implemented
 
