@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "target": "gc",
+ "id": "GBTR04",
+ "options": {
+  "rel_base": "0x8040BC40",
+  "rel_bss": "0x804489A0",
+  "gx_profile": "dgx-rel.json"
+ }
+}

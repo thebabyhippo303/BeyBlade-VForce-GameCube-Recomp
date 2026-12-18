@@ -374,6 +374,7 @@ struct Core {
     const NimbusModule* module = nullptr;
     bool is_rel = false;
     u32 rel_id = 0, rel_base = 0, rel_bss = 0;
+    bool has_gx = false; // false: the module never writes the gather pipe (no Direct GX sites, no state)
     u8* gp_buf = nullptr;
     u32* gp_n = nullptr;
     unsigned *tail_n = nullptr, *draw_open = nullptr, *draw_raw = nullptr, *last_slot = nullptr;
@@ -575,6 +576,12 @@ struct Machine {
                       cpu.gpr[31], double(now) / double(kCpuHz), (unsigned long long)fields,
                       word_at(0x802A2CB0u), word_at(0x802A3090u), word_at(0x802A3094u), word_at(0x80036564u),
                       cpu.gpr[13]);
+        if (const char* dump = std::getenv("BEY_DUMP_RAM")) { // diagnostics: guest RAM at the stop
+            if (FILE* f = std::fopen(dump, "wb")) {
+                std::fwrite(ram, 1, kRamSize, f);
+                std::fclose(f);
+            }
+        }
         dump_stack();
         die(buf);
     }
@@ -1126,9 +1133,9 @@ void si_fill_pad_report(Machine& m, int ch, uint8_t* dst) {
     dst[3] = uint8_t((pad.buttons >> 8) & 0xFF);
     dst[4] = uint8_t(pad.buttons & 0xFF);
     dst[5] = stick(pad.x);
-    dst[6] = uint8_t(255 - stick(pad.y));
+    dst[6] = stick(pad.y);
     dst[7] = stick(pad.cx);
-    dst[8] = uint8_t(255 - stick(pad.cy));
+    dst[8] = stick(pad.cy);
     dst[9] = uint8_t(std::clamp<int32_t>(pad.l, 0, 255));
     dst[10] = uint8_t(std::clamp<int32_t>(pad.r, 0, 255));
 }
@@ -1198,6 +1205,37 @@ void si_poll(Machine& m) {
             pad.x = m.live_x.load(); pad.y = m.live_y.load();
             pad.cx = m.live_cx.load(); pad.cy = m.live_cy.load();
             pad.l = m.live_l.load(); pad.r = m.live_r.load();
+            // Replay: BEY_PAD_REPLAY=FILE of "FIELD BUTTONS X Y" lines (as
+            // BEY_PAD_RECORD writes them): the pad takes each line's state from
+            // its field on. The run is deterministic, so a recorded route
+            // replays exactly (uncapped, with any tracing).
+            static std::vector<std::array<long long, 4>> replay;
+            static bool replay_loaded = false;
+            if (!replay_loaded) {
+                replay_loaded = true;
+                if (const char* path = std::getenv("BEY_PAD_REPLAY")) {
+                    if (FILE* f = std::fopen(path, "r")) {
+                        long long a, b, c, d;
+                        while (std::fscanf(f, "%lld %llx %lld %lld", &a, &b, &c, &d) == 4) replay.push_back({a, b, c, d});
+                        std::fclose(f);
+                    }
+                    std::fprintf(stderr, "beyblade-gc: pad replay %s: %zu changes\n", path, replay.size());
+                }
+            }
+            for (const auto& r : replay) {
+                if (u64(r[0]) > m.fields) break;
+                pad.buttons = u32(r[1]); pad.x = s32(r[2]); pad.y = s32(r[3]);
+            }
+            if (const char* rec = std::getenv("BEY_PAD_RECORD")) {
+                static u32 last_b = 0; static s32 last_x = 0, last_y = 0;
+                if (pad.buttons != last_b || pad.x != last_x || pad.y != last_y) {
+                    if (FILE* f = std::fopen(rec, "a")) {
+                        std::fprintf(f, "%llu %x %d %d\n", (unsigned long long)m.fields, pad.buttons, pad.x, pad.y);
+                        std::fclose(f);
+                    }
+                    last_b = pad.buttons; last_x = pad.x; last_y = pad.y;
+                }
+            }
             // Diagnostics: BEY_PAD_SCRIPT="FIELD:BUTTONS:FIELDS,..." holds
             // buttons (hex) from a field for a number of fields (headless runs).
             if (const char* s = std::getenv("BEY_PAD_SCRIPT")) {
@@ -1215,9 +1253,11 @@ void si_poll(Machine& m) {
         auto axis = [](int32_t v) { return u32(std::clamp(v, -128, 127) + 128); }; // 0x80 = centre
         // Buttons in the high half (Left 1, Right 2, Down 4, Up 8, Z 0x10,
         // R 0x20, L 0x40, A 0x100, B 0x200, X 0x400, Y 0x800, Start 0x1000)
-        // plus 0x80 (the pad reports with its origin); stick Y up = larger.
-        const u32 hi = ((u32(pad.buttons) & 0x1F7Fu) | 0x0080u) << 16 | axis(pad.x) << 8 | axis(-pad.y);
-        const u32 lo = axis(pad.cx) << 24 | axis(-pad.cy) << 16 |
+        // plus 0x80 (the pad reports with its origin). Stick Y up = larger,
+        // and the renderer's pad already uses +Y = up (checked in the window:
+        // Up walks the blader up the BBA hall).
+        const u32 hi = ((u32(pad.buttons) & 0x1F7Fu) | 0x0080u) << 16 | axis(pad.x) << 8 | axis(pad.y);
+        const u32 lo = axis(pad.cx) << 24 | axis(pad.cy) << 16 |
                        u32(std::clamp<int32_t>(pad.l, 0, 255)) << 8 | u32(std::clamp<int32_t>(pad.r, 0, 255));
         m.mmio[(0x6404 + ch * 12) / 2] = u16(hi >> 16);
         m.mmio[(0x6406 + ch * 12) / 2] = u16(hi);
@@ -2459,6 +2499,16 @@ void wire_core_common(Machine& m, Core& c) {
 }
 
 void wire_core_gx(Machine& m, Core& c) {
+    // A REL with no gather-pipe stores is lifted without the Direct GX
+    // hooks and has none of their symbols; it never owns the gather state.
+    // Its gp_direct stays 0, so a stray gather-pipe store would reach the
+    // host's raw-FIFO loud stop rather than an unused buffer.
+    if (c.is_rel && !dlsym(c.lib, "nimbus_gx_stream")) {
+        c.has_gx = false;
+        if (int* d = reinterpret_cast<int*>(dlsym(c.lib, "sagas_gp_direct"))) *d = 0;
+        return;
+    }
+    c.has_gx = true;
     auto cs = reinterpret_cast<bey::NimbusGxStream**>(dlsym(c.lib, "nimbus_gx_stream"));
     auto ct = reinterpret_cast<const bey::NimbusGxApi**>(dlsym(c.lib, "nimbus_gx_table"));
     auto lift_slot = reinterpret_cast<void (**)(int)>(dlsym(c.lib, "nimbus_gx_lift"));
@@ -2489,6 +2539,7 @@ void wire_core_gx(Machine& m, Core& c) {
 // host's lift callback reads that core's buffer from now on.
 void use_core_gx(Machine& m, size_t next) {
     Core& to = m.cores[next];
+    if (!to.has_gx) return; // the gather state stays with its current owner
     if (next != m.active_core) {
         const Core& from = m.cores[m.active_core];
         const u32 n = *from.gp_n;

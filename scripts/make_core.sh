@@ -69,3 +69,14 @@ fi
 (cd "$WORK" && "$KIT/nimbus-lift" --profile "$WORK/rel-menu-profile.json" --input "$WORK/menu.rel" \
    --out "$REL_OUT" --compile --jobs "${JOBS:-4}")
 echo "make_core: menu.rel core at $REL_OUT/native/GBTR05.so (--rel-core 5:0x8040BC40:0x804740C0:<path>)"
+
+# battle.rel (module 4): linked at the same base once menu.rel is unloaded.
+python3 "$REPO_ROOT/scripts/disc_file.py" "$DISC" battle.rel "$WORK/battle.rel"
+REL_OUT="$WORK/ppc-battle"
+if [ -e "$REL_OUT" ]; then
+  echo "make_core: $REL_OUT already exists; remove it to relift" >&2
+  exit 1
+fi
+(cd "$WORK" && "$KIT/nimbus-lift" --profile "$WORK/rel-battle-profile.json" --input "$WORK/battle.rel" \
+   --out "$REL_OUT" --compile --jobs "${JOBS:-4}")
+echo "make_core: battle.rel core at $REL_OUT/native/GBTR04.so (--rel-core 4:0x8040BC40:0x804489A0:<path>)"
