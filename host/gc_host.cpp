@@ -2441,6 +2441,10 @@ void fire_events(Machine& m) {
             m.mc_status |= 0x01;
             m.mc_status &= ~0x80u;
             m.mc_irq_set = true;
+            // The card signals the finished erase/program on its interrupt
+            // line (enabled by command 81 01): EXIINT on channel 0, which
+            // the SDK waits for before the next page.
+            if (m.mc_irq_switch & 1) m.exi_csr[0] |= 0x2;
             exi_update_irq(m);
             card_flush(m);
             break;

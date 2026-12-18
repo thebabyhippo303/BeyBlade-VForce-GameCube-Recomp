@@ -86,12 +86,15 @@ pad in one run (not investigated yet).
 
 ## Known faults
 
-- The card is reported as "damaged" and saving is not possible yet. A
-  card file from an earlier run had its second block-allocation copy
-  (block 4) erased to 0xFF while the ID, directories and first map were
-  valid: the game's map update erased the block and the following page
-  writes did not land. `BEY_TRACE_MC` now traces card commands to find out
-  why (not yet run).
+- Memory card (fixed after 8b2df6d): the card never raised its
+  interrupt after an erase or page program, so the SDK's block-map update
+  stopped after erasing block 4 and the card read as "damaged". The finished
+  erase/program now sets EXIINT on channel 0 (when the game enabled card
+  interrupts with command 81 01). Verified: on an empty card the game erases
+  and programs 18 blocks and creates its save `bayblade2002` (GBTE70, 7
+  blocks); ID, both directories and both block maps pass the SDK's checks;
+  on the next boot the game reads all 7 blocks back. Not yet verified: a
+  player profile saved and continued after a restart.
 - Stick Y was inverted until commit after fec94fa (fixed).
 
 ## Not yet verified / not implemented
@@ -100,5 +103,5 @@ pad in one run (not investigated yet).
   surround fold, compressor and polyphase resampler are approximations:
   linear interpolation, clamp, S folded at half into L/R).
 - A won fight, Stadium Out / Crash Out results, the other modes.
-- Memory-card save/reload round trip; pads beyond channel 0.
+- Save → continue round trip with a player profile; pads beyond channel 0.
 - Linux/Windows/Android packaging, launcher flow, netplay.
