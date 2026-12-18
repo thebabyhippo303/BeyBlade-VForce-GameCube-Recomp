@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "cpu_abi.h"
+#include "gc_ax.h"
 #include "gc_disc.h"
 #include "gx_abi.h"
 #include "hashi/gc_dev.h"
@@ -491,6 +492,9 @@ struct Machine {
     u32 rom_param = 0;
     u32 rom_ucode_addr = 0, rom_ucode_len = 0;
     int ax_state = 0;
+    u32 ax_words = 0;   // command-list length from the BABExxxx announcement
+    bey::AxFrame ax;    // the AX microcode's frame work, done by the host
+    u32 aid_play = 0, aid_play_len = 0; // AI-DMA buffer being played
     u32 ar_mm = 0, ar_ar = 0, ar_cnt = 0;
     u16 ar_info = 0, ar_mode = 1, ar_refresh = 0;
     u32 aid_start = 0;
@@ -690,6 +694,10 @@ void mc_select(Machine& m, bool on) {
         m.mc_pos = 0;
         return;
     }
+    static const bool trace = std::getenv("BEY_TRACE_MC") != nullptr;
+    if (trace && m.mc_cmd != 0x83 && m.mc_cmd != 0x89)
+        std::fprintf(stderr, "[mc] cmd=%02x addr=%06x bytes=%u t=%.4f pc=%08x\n", m.mc_cmd, m.mc_addr, m.mc_pos,
+                     double(m.now) / double(kCpuHz), m.cpu.pc);
     const u32 size = u32(m.card.size());
     if (!m.card.empty() && m.mc_cmd == 0xF1 && m.mc_pos > 2) {
         const u32 base = (m.mc_addr & (size - 1)) & ~0x1FFFu;
@@ -859,14 +867,24 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
     } else if (m.ucode == 3) { // AX microcode, mailbox-level only (no mixing yet)
         switch (m.ax_state) {
         case 0: // waiting for a command-list announcement (BABExxxx)
-            if ((mail & 0xFFFF0000u) == 0xBABE0000u) m.ax_state = 1;
+            if ((mail & 0xFFFF0000u) == 0xBABE0000u) {
+                m.ax_state = 1;
+                m.ax_words = mail & 0xFFFF;
+            }
             break;
-        case 1: // command-list address: yield back to the CPU
+        case 1: { // command-list address: run the frame, then yield to the CPU
+            std::string err;
+            if (!m.ax.run(m.ram, kRamSize, m.aram.data(), u32(m.aram.size()), mail, m.ax_words, err))
+                m.loud_stop(err.c_str(), mail);
             m.schedule(EV_DSP_MAIL, m.now + 2500, 0xDCD10002u); // DSP_YIELD
             m.ax_state = 2;
             break;
+        }
         default: // running: resume / new list / reset mails
-            if ((mail & 0xFFFF0000u) == 0xBABE0000u) m.ax_state = 1;
+            if ((mail & 0xFFFF0000u) == 0xBABE0000u) {
+                m.ax_state = 1;
+                m.ax_words = mail & 0xFFFF;
+            }
             else if (mail == 0xCDD10002u) dsp_set_ucode(m, 1); // MAIL_RESET via ROM
             break;
         }
@@ -1610,6 +1628,8 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
             } else if (!was) {
                 m.cancel(EV_AI_DMA);
                 const u32 blocks = (v & 0x7FFF) ? (v & 0x7FFF) : 1;
+                m.aid_play = m.aid_start;
+                m.aid_play_len = blocks * 32;
                 const u64 period = u64(blocks) * 32 * kCpuHz / (4 * aid_rate(m)); // 32-byte blocks of 16-bit stereo
                 m.schedule(EV_AI_DMA, m.now + period);
             }
@@ -2380,10 +2400,12 @@ void fire_events(Machine& m) {
                         }
                     }
                     std::fprintf(stderr,
-                                 "[status] field=%llu pc=%08x lr=%08x pi_cause=%05x pi_mask=%05x msr=%08x xfb=%08x gpbuf=%u draws=%llu events=%zu r31=%08x polled=%04x dspcr=%04x dspmailq=%zu\n",
+                                 "[status] field=%llu pc=%08x lr=%08x pi_cause=%05x pi_mask=%05x msr=%08x xfb=%08x gpbuf=%u draws=%llu events=%zu r31=%08x polled=%04x dspcr=%04x dspmailq=%zu ax=%llu/%llu/%llu/%llu\n",
                                  (unsigned long long)m.fields, m.cpu.pc, m.cpu.lr, m.pi_cause, m.pi_mask, m.cpu.msr,
                                  vi_xfb_top(m), m.gp_n ? *m.gp_n : 0, (unsigned long long)m.lift_draws, m.events.size(),
-                                 m.cpu.gpr[31], polled ? rd16be(polled) : 0xFFFF, m.dspcr, m.dsp_mail.size());
+                                 m.cpu.gpr[31], polled ? rd16be(polled) : 0xFFFF, m.dspcr, m.dsp_mail.size(),
+                                 (unsigned long long)m.ax.lists, (unsigned long long)m.ax.voice_frames,
+                                 (unsigned long long)m.ax.stops, (unsigned long long)m.ax.loops);
                 }
                 dtk_advance(m);
                 // SIPOLL: Y polls per field, X lines apart. Every field gets a
@@ -2427,11 +2449,16 @@ void fire_events(Machine& m) {
             break;
         case EV_AI_DMA: {
             // One AI-DMA buffer played: AIDINT in DSPCR; the DMA restarts
-            // from the start address while it stays enabled.
+            // from the start address while it stays enabled. The buffer
+            // that just played goes to the output.
+            if (const uint8_t* pcm = m.ram_ptr(m.aid_play, m.aid_play_len))
+                m.eop.audio(0, pcm, m.aid_play_len / 4, aid_rate(m), 255, 255);
             dsp_raise(m, 0x8);
             if (m.aid_ctrl & 0x8000) {
                 const u32 blocks = (m.aid_ctrl & 0x7FFF) ? (m.aid_ctrl & 0x7FFF) : 1;
                 m.aid_left = u16(blocks);
+                m.aid_play = m.aid_start;
+                m.aid_play_len = blocks * 32;
                 m.schedule(EV_AI_DMA, m.now + u64(blocks) * 32 * kCpuHz / (4 * aid_rate(m)));
             }
             break;

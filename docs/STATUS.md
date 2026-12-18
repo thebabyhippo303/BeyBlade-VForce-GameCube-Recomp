@@ -1,8 +1,10 @@
-# Status — 2026-12-17 (boot bring-up, Direct GX, REL cores)
+# Status — 2026-12-17 (first natively played fight; AX/MusyX audio frames)
 
-Not playable yet. No gameplay frame has been shown and no fight has been
-reached. Everything below was observed in runs on the laptop with the EoP
-window session; nothing here is menu/title proof.
+A fight has been played natively: launch, collisions, both Bit-Beast attacks
+and a Sleep Out result, driven live with keys in the EoP window on the laptop
+(computer use, run `fight4`, direct host run of the current tree; pictures and
+the launch clip are kept in the work folder, not in this repo). This was a
+direct host run, not the launcher or a package, so it is not release proof.
 
 ## Verified
 
@@ -56,21 +58,47 @@ window session; nothing here is menu/title proof.
 - Routes are recorded and replayed by field (`BEY_PAD_RECORD` /
   `BEY_PAD_REPLAY`); a replay reproduces a run exactly.
 
+- Audio DSP frames (`host/gc_ax.cpp`): the AX microcode's per-frame work is
+  done by the host for both list builders the game uses, the SDK's
+  `__AXNextFrame` and MusyX's `salBuildCommandList` (studios chained by
+  SETUP / DL_AND_VOL_MIX / UPLOAD_LRS, lists chained by MORE). Voices are
+  decoded from ARAM (DSP-ADPCM, PCM16, PCM8), resampled, enveloped, mixed
+  to main/aux buses with the CPU's per-millisecond PB updates, and the DSP's
+  fields (state, address, ADPCM history) are written back. Before this the
+  game hung at round 2 waiting for a voice to end; with it the battle runs
+  to its result. Unknown commands, formats or addresses are loud stops.
+  AI-DMA buffers are handed to EoP audio as they finish playing.
+- Played in the window (run `fight4`): tournament Round 1 vs Max (replayed
+  route, ends with "You earned 20 BP!"), then vs Ozuma live: Gimmick screen,
+  countdown, launch meter during "Let it…", launch ("Here goes!", spin
+  counter climbing), collisions with HP and spin falling, Ozuma's Bit-Beast
+  (Defense), our Bit-Beast on B ("Go, my Bit Beast!", spin restored), round
+  ended by Sleep Out. Missed launches, WIN/WINNER screens and the
+  consolation rematch also work. 58,800 fields in one run without a stop,
+  19.7M typed draws, `fifo_bytes=0`.
+
 ## Current state
 
-The fight itself has not yet been played and watched in the window. The
-Free Battle VS screen stopped reading the pad in one run (not
-investigated yet; the tournament route reaches the battle).
+Fights are playable from the tournament. The launch needs A pressed while
+the gold meter fills during "Let it…" (pressing earlier, or not before
+"Rip!", is a missed launch). The Free Battle VS screen stopped reading the
+pad in one run (not investigated yet).
 
 ## Known faults
 
-- The freshly formatted card image is reported as "damaged" by the game
-  (Hashi gc-dev format vs this SDK's card check); saving is not possible yet.
+- The card is reported as "damaged" and saving is not possible yet. A
+  card file from an earlier run had its second block-allocation copy
+  (block 4) erased to 0xFF while the ID, directories and first map were
+  valid: the game's map update erased the block and the following page
+  writes did not land. `BEY_TRACE_MC` now traces card commands to find out
+  why (not yet run).
 - Stick Y was inverted until commit after fec94fa (fixed).
 
 ## Not yet verified / not implemented
 
-- First presented game frame, title, menus, gameplay, a fight.
-- AX mixing (mailbox level only; DTK streaming decode goes to EoP audio).
+- AX output has not been listened to (it is mixed and pushed; the
+  surround fold, compressor and polyphase resampler are approximations:
+  linear interpolation, clamp, S folded at half into L/R).
+- A won fight, Stadium Out / Crash Out results, the other modes.
 - Memory-card save/reload round trip; pads beyond channel 0.
 - Linux/Windows/Android packaging, launcher flow, netplay.

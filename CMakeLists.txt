@@ -19,6 +19,7 @@ target_include_directories(hashi_gc_cheats PUBLIC third_party/hashi/components/g
 target_compile_options(hashi_gc_cheats PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 add_executable(beyblade-gc
+  host/gc_ax.cpp
   host/gc_host.cpp
   host/gc_disc.cpp)
 target_include_directories(beyblade-gc PRIVATE host)
