@@ -1222,10 +1222,12 @@ void si_poll(Machine& m) {
                     std::fprintf(stderr, "beyblade-gc: pad replay %s: %zu changes\n", path, replay.size());
                 }
             }
-            for (const auto& r : replay) {
-                if (u64(r[0]) > m.fields) break;
-                pad.buttons = u32(r[1]); pad.x = s32(r[2]); pad.y = s32(r[3]);
-            }
+            // After its last entry the replay hands the pad back to live input.
+            if (!replay.empty() && m.fields <= u64(replay.back()[0]))
+                for (const auto& r : replay) {
+                    if (u64(r[0]) > m.fields) break;
+                    pad.buttons = u32(r[1]); pad.x = s32(r[2]); pad.y = s32(r[3]);
+                }
             if (const char* rec = std::getenv("BEY_PAD_RECORD")) {
                 static u32 last_b = 0; static s32 last_x = 0, last_y = 0;
                 if (pad.buttons != last_b || pad.x != last_x || pad.y != last_y) {

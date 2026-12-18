@@ -39,7 +39,15 @@ def main():
 
     disc = take("--disc", "BEY_DISC")
     core = take("--core", "BEY_CORE", find_first(
-        [os.path.join(work, "ppc", "native", "19B532.so")]))
+        [os.path.join(work, "ppc", "native", "GBTE70.so")]))
+    # REL modules lifted by scripts/make_core.sh, each for its run-time link
+    # address (module id : base : BSS : core).
+    rel_cores = []
+    for rel_id, base, bss, folder, name in (("5", "0x8040BC40", "0x804740C0", "ppc-menu", "GBTR05.so"),
+                                            ("4", "0x8040BC40", "0x804489A0", "ppc-battle", "GBTR04.so")):
+        path = os.path.join(work, folder, "native", name)
+        if os.path.exists(path):
+            rel_cores += ["--rel-core", f"{rel_id}:{base}:{bss}:{path}"]
     eop = take("--eop", "EOP_LIB", find_first([
         os.path.expanduser("~/eye-of-providence-public/build/renderer/base/native/sagas/libsagas_live_graphics.so")]))
     exe = take("--exe", "BEY_EXE", os.path.join(repo, "build", "beyblade-gc"))
@@ -53,7 +61,7 @@ def main():
     if not os.path.exists(exe):
         print(f"launcher: host executable not found at {exe} (run scripts/build_all.sh)", file=sys.stderr)
         return 2
-    cmd = [exe, "--core", core, "--disc", disc, "--eop", eop, *args]
+    cmd = [exe, "--core", core, *rel_cores, "--disc", disc, "--eop", eop, *args]
     print("launcher:", " ".join(cmd), file=sys.stderr)
     return subprocess.call(cmd)
 
