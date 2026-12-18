@@ -2383,10 +2383,14 @@ void fire_events(Machine& m) {
 void live_input(const SagasLivePad* pad) {
     Machine& m = *g_machine;
     if (pad->port > 3) return;
+    if (std::getenv("BEY_TRACE_PAD") && pad->port != 0 && pad->buttons)
+        std::fprintf(stderr, "[pad] port %u buttons %04x (no controller on that channel yet)\n", pad->port, pad->buttons);
+    if (pad->port != 0) return; // channels 1-3 have no controller attached yet
     // Renderer window buttons use the SagasLivePad mask, which matches
     // the GC pad report bits used by si_execute.
     if (std::getenv("BEY_TRACE_PAD") && pad->buttons != m.live_buttons.load())
-        std::fprintf(stderr, "[pad] buttons %04x stick %d,%d\n", pad->buttons, pad->x, pad->y);
+        std::fprintf(stderr, "[pad] port %u buttons %04x stick %d,%d field %llu\n", pad->port, pad->buttons, pad->x, pad->y,
+                     (unsigned long long)m.fields);
     m.live_buttons.store(pad->buttons);
     m.live_x.store(pad->x);
     m.live_y.store(pad->y);
