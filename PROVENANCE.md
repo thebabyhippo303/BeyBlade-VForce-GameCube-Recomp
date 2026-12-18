@@ -86,12 +86,48 @@ this repository (see `.gitignore`); they live in the per-user work folder
 
 ## Renderer release used by setup
 
-- Eye of Providence 0.1.1 Linux release
-  (https://github.com/thebabyhippo303/eye-of-providence/releases/tag/v0.1.1,
-  tag commit `c34353e9d61a62b6a7b4380a5be9a3b370538563`), tarball
-  `eye-of-providence-0.1.1-linux-x86_64.tar.gz` SHA-256
-  `d703e2a9f65155673cbf46b8e974e9b148b6e47befb47478c235013dc402956d`
+- Eye of Providence 0.1.2 Linux release
+  (https://github.com/thebabyhippo303/eye-of-providence/releases/tag/v0.1.2,
+  tag commit `b158e0c2f6729cc81bab5a3f04c37758373eeddd`), tarball
+  `eye-of-providence-0.1.2-linux-x86_64.tar.gz` SHA-256
+  `26eaa5d04a08844ba283b559c06ed027b3712f5ea9129435bde898be8c1f9e92`
   (pinned in `scripts/build_eop.sh`; matches the release's `SHA256SUMS`).
+  Before 2026-12-18 ~04:00 the port used 0.1.1 (tag commit `c34353e`,
+  SHA-256 `d703e2a9…956d`).
+
+## Changes made to Eye of Providence for this port
+
+Eye of Providence belongs to the same owner. This port does not carry a
+patched copy: each change was made in the renderer's own repository,
+tested there and released, and `scripts/build_eop.sh` pins that release.
+
+- **0.1.2 — original-texture cache sized from memory** (EoP commit
+  `0f2509e`, released in `v0.1.2`). In `renderer/base/graphics/aurora/lib/
+  gfx/gxcore_draw.cpp` the cache of decoded original textures had a fixed
+  limit of 64 MiB and 512 entries. This game's battle uses about 390 MiB in
+  about 690 textures, so every picture evicted textures and decoded them
+  again on the renderer's GPU thread (about 250 ms a picture: 5–6 game FPS
+  at real speed in the battle intro and the stadium dips). The limit now
+  follows available memory like the HD-pack budget: a quarter of what is
+  available, at most an eighth of the system, 256–1024 MiB (Android
+  128–512 MiB), 8192 entries; `GC_TEX_ORIG_MB` overrides it in development
+  builds. EoP's 69 tests pass; its bundled trial scene renders
+  pixel-identical to 0.1.1. Effect on this port: see README "Performance".
+
+## Code adapted from the Nimbus host (owner's permission)
+
+On 2026-12-18 the owner allowed taking parts of the private Nimbus 2.4
+host directly ("YOU CAN COPY THE FUCKING NIMBUS HOST DIRECTLY OKAY TAKE THE
+BEST PARTS"). Adapted into `host/gc_host.cpp`, rewritten in this host's
+C++ style, released here under GPL-3.0-only by the owner's leave:
+
+- `hugetext` / `hugeram`: the core's code segment and guest RAM moved onto
+  2 MiB pages (copy out, anonymous `MADV_HUGEPAGE` mapping, copy back
+  nearest the dispatcher first, `MADV_COLLAPSE`, re-collapse on an
+  idle-priority thread later).
+- The idea and shape of the idle-loop skip (`--idle`) and of placing the CPU
+  thread on its own P-core with the renderer's threads on the E-cores; the
+  code for both is this host's own.
 
 ## References consulted (not copied)
 
@@ -104,6 +140,7 @@ this repository (see `.gitignore`); they live in the per-user work folder
   `nimbus-probe` entry pattern)
 - Hashi public README/PROVENANCE (component catalogue)
 
-The owner's private `~/nimbus` tree was used only as a read-only reference
-for GameCube host register facts, per the owner's instruction; no code
-from it is in this repository.
+Until 2026-12-18 the owner's private `~/nimbus` tree was used only as a
+read-only reference for GameCube host register facts, per the owner's
+instruction. Since then the parts listed under "Code adapted from the
+Nimbus host" are in this repository, by the owner's permission.

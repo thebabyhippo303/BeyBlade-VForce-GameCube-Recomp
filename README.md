@@ -49,7 +49,7 @@ sudo apt-get install build-essential git cmake ninja-build clang-20 python3 pyth
 ## Quick start
 
 ```sh
-# 1. Once: download Eye of Providence 0.1.1 (checksum pinned), build the host,
+# 1. Once: download Eye of Providence 0.1.2 (checksum pinned), build the host,
 #    unpack and check your disc, lift and compile the game (all into ../work).
 scripts/setup.sh "/path/to/your/Beyblade disc or archive"
 
@@ -125,14 +125,97 @@ way), Windows/Android, netplay, and listening to the audio.
 
 ## Performance
 
-PERFORMANCE_PLACEHOLDER
+Measured 2026-12-18 on the laptop (Intel Core Ultra 7 155H, Arc
+graphics, Linux, 15 GB), with the Eye of Providence **0.1.2 release** and
+the `-O2` core `setup.sh` builds. Every run replays the same recorded
+tournament route (21,000 video fields = 350 guest seconds: boot, hall,
+menus, battle intro and a battle in the stadium) from an empty card, with
+the performance overlay on. FPS counts **game pictures** (display copies
+to the XFB; this game makes up to one full 640×448 picture a field), timed from
+`BEY_FRAME_LOG`; 1% low is the FPS of the slowest 1% of frame times.
+
+**At real speed** (what you play; renderer at 1×, 640×480):
+
+| Stretch | Avg FPS | 1% low | Lowest second | Frame ms p50 / p99 |
+|---|---|---|---|---|
+| Hall and menus | 59.2 | 30.3 | 49 | 16.4 / 33.0 |
+| Battle intro | 59.0 | 30.3 | 49 | 16.7 / 33.0 |
+| Stadium (battle) | **59.7** | **52.5** | 48 | 16.2 / 19.1 |
+
+Through the launcher at its default 2× (1280×960) the same route gives the
+same picture: stadium 59.7 FPS average, 1% low 52.4, frame ms p99 19.1;
+the overlay showed Speed 100% and Max 253% (headroom) in the stadium.
+
+![Stadium at 2× through the launcher, performance overlay on](docs/screenshots/performance-overlay.png)
+
+The 33 ms frames in the hall and intro are the game's own 30-picture
+moments (the same before and after this pass); the one long frame of the
+route (250 ms) is a load during the boot logos.
+
+**Uncapped** (how much headroom there is; `--uncapped`, renderer at 1×,
+Vulkan present mode Mailbox because this laptop's driver refused Immediate):
+
+| Stretch | Avg FPS | 1% low | Frame ms p50 / p99 / max |
+|---|---|---|---|
+| Hall and menus | 544 | 335 | 1.7 / 3.0 / 52.5 |
+| Battle intro | 352 | 158 | 2.7 / 6.3 / 75.2 |
+| Stadium | **376** | **213** | 2.6 / 4.7 / 37.1 |
+| Whole route | 400 | 201 | 2.3 / 5.0 / 80.2 |
+
+The whole route ran in 49 s instead of 350 s (7× real time).
+
+**Where it came from.** Before this pass the same route ran at 43.6 FPS
+average uncapped with a 1% low of 7.4, and at real speed the battle intro
+fell to 5–6 FPS. Each lever was measured with only that lever turned off,
+whole route, uncapped (two runs with everything on differ by about 10%):
+
+| Turned off | Avg FPS | 1% low |
+|---|---|---|
+| nothing (two runs) | 385 / 422 | 195 / 210 |
+| original-texture cache back to 64 MiB (EoP 0.1.2 source with `GC_TEX_ORIG_MB=64`, i.e. the 0.1.1 limit) | 239 overall; **stadium 3.2** | 49.6; stadium 2.0 |
+| core at `-O0` instead of `-O2` | 73.8 | 45.1 |
+| idle-loop skip | 282 | 164 |
+| thread placement (CPU thread on its own P-core, renderer on E-cores) | 352 | 173 |
+| 2 MiB pages for the core's code and guest RAM | 417 | 222 (no measurable gain here: this laptop gave only 2 of 52 MiB) |
+
+- **Renderer texture cache (the stutter at transitions).** Profiling showed
+  the renderer's GPU thread at about 93% of a core decoding textures while
+  the GPU itself was 25% busy. Eye of Providence 0.1.1 kept decoded original
+  textures in a fixed 64 MiB / 512-entry cache; this game's battle uses
+  about 390 MiB in about 690 textures, so every picture evicted and decoded
+  them again (about 250 ms a picture). Fixed in Eye of Providence and
+  released as 0.1.2, see "Changes made to Eye of Providence".
+- **`-O2` core.** The lifter's default is `-O0` (a debugging build);
+  `make_core.sh` now asks for `-O2` (`BEY_OPT` overrides).
+- **Idle-loop skip.** Before, 45% of the CPU thread's time went to the SDK
+  idle loop spinning (`0x8004F0B4`); `--idle` jumps to the next event
+  instead.
+- **Thread placement** puts the CPU thread on the fastest P-core with its
+  sibling free and the renderer's threads on the E-cores (`BEY_PLACE=off`
+  turns it off).
+
+**What limits it now.** Uncapped, the CPU thread is no longer the limit:
+the renderer's GX thread is about 97% and its GPU thread 100% busy. The
+next work is in the renderer, not this host.
+
+**Note on the overlay's FPS row.** Eye of Providence's overlay counts
+changes of the displayed XFB address. This game copies a new picture into
+the same XFB every field and swaps the address only every other field, so
+the overlay shows 30 while the game makes 60 different pictures a second
+(`BEY_TRACE_FIN` shows one 640×448 copy per field). The tables above count
+the copies.
+
+Not measured yet: Windows and Android (no builds of this port for them
+yet), PGO/BOLT, and the paced run through the launcher on other machines.
 
 ## Replay and diagnostics
 
 Run options: `--frames N`, `--seconds N`, `--uncapped`, `--status-every N`,
 `--trace-{mmio,spr,di,si,dsp,exi} N`, `--save-dir DIR`, `--card-a FILE`,
-`--eop-dir DIR`; see `build/beyblade-gc --help`. `scripts/run.sh` passes
-any of them through.
+`--eop-dir DIR`, `--idle ADDR:SDA`; see `build/beyblade-gc --help`.
+`scripts/run.sh` passes any of them through and sets `--idle` for this
+game's idle loop. `--frames` and `--seconds` only stop a run; only
+`--uncapped` lifts the real-speed pacing.
 
 The pad of channel 1 can be recorded and replayed by video field:
 `BEY_PAD_RECORD=FILE` writes `FIELD BUTTONS X Y` lines,
@@ -141,6 +224,15 @@ input. A run is deterministic, so a recorded route replays exactly; give
 each replay its own empty `--save-dir`. Other switches: `BEY_TRACE_PAD`,
 `BEY_TRACE_MC` (memory-card commands), `BEY_TRACE_PERF` (the overlay's
 numbers once a second), `BEY_DUMP_RAM=FILE` (guest RAM at a loud stop).
+
+Performance switches: `BEY_FRAME_LOG=FILE` writes one line per game
+picture (field, monotonic ns, REL module, draws) for frame-time statistics;
+`BEY_TRACE_FIN=LO:HI` prints, for each field in that range, the GPU sync
+state (draw-done and token requests against completions, display copies
+with their source size); `BEY_PLACE=off` leaves thread placement to the
+scheduler; `BEY_HUGETEXT=0` / `BEY_HUGERAM=0` keep the core's code / guest
+RAM on 4 KiB pages (use `BEY_HUGETEXT=0` when profiling, so `perf` can name
+the core's functions).
 
 ## Smoke test
 
@@ -194,13 +286,33 @@ Times from this repository's history (CST), from the first commit.
   option (taught by this game), so `main.dol`, `menu.rel` and `battle.rel`
   are lifted into a single `.so`; the kit patch this repository carried is
   now part of the lifter (commit `709d190`).
+- **12-18 ~03:00** — Performance pass: the core is compiled at `-O2`, the
+  SDK idle loop is skipped, the CPU thread gets its own P-core and the
+  renderer's threads the E-cores, and the core's code is put on 2 MiB pages.
+  Profiling showed the crawl at transitions was the renderer's texture
+  cache: Eye of Providence kept decoded original textures in a fixed 64 MiB,
+  and this game's battle needs about 390 MiB, so it decoded the same
+  textures again every picture. Fixed in Eye of Providence itself and
+  released as v0.1.2 (see "Changes made to Eye of Providence").
+
+## Changes made to Eye of Providence
+
+This port needed one change in the renderer, made in Eye of Providence's
+own repository and released there, so the port uses an unmodified
+release:
+
+- **0.1.2** (EoP commit `0f2509e`): the cache of decoded original textures
+  is sized from available memory (256–1024 MiB, Android 128–512 MiB, 8192
+  entries) instead of a fixed 64 MiB / 512 entries. All 69 EoP tests pass
+  and its trial scene renders pixel-identical to 0.1.1. Details and
+  measurements: `PROVENANCE.md`.
 
 ## License and provenance
 
 The host, scripts, launcher and documents are **GPL-3.0-only** (`LICENSE`).
 The vendored Hashi components keep their MIT notice
 (`third_party/hashi/LICENSE-MIT.txt`). Nimbus Lifter (pinned Kit 07 commit),
-Eye of Providence (0.1.1 release) and the game disc are not bundled and stay
+Eye of Providence (0.1.2 release) and the game disc are not bundled and stay
 under their own terms. The AX and MusyX command handling was written from
 the CPU side of the public SDK reconstruction and the public MusyX runtime
 (AxioDL, CC0); no emulator code is used. Exact revisions, digests and

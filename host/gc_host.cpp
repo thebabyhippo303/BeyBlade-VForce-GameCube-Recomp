@@ -37,7 +37,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <dirent.h>
+#include <link.h>
 #include <dlfcn.h>
+#include <sched.h>
 #include <map>
 #include <mutex>
 #include <string>
@@ -65,6 +68,9 @@ constexpr u64 kTbRatio = 12;                  // timebase/decrementer tick = bus
 constexpr u64 kViHalfLineCycles = kCpuHz * 1001ull / (60000ull * 525ull); // one VI half-line
 constexpr u32 kViHalfLinesPerFrame = 1050;
 constexpr u64 kSliceCycles = 4096;            // dispatch budget cap: the core's loops leave 4096 cycles past it
+
+// A BEY_* diagnostic switch, read once per call site (these are checked in hot paths).
+#define BENV(name) ([]() -> const char* { static const char* const v = std::getenv(name); return v; }())
 
 [[noreturn]] void die(const char* what) {
     std::fprintf(stderr, "beyblade-gc: %s\n", what);
@@ -102,6 +108,7 @@ struct Options {
     std::string core;      // lifted module .so (required)
     std::vector<std::string> rel_cores;  // ID:BASE:BSS:PATH, one lifted core per REL module
     std::vector<std::string> rel_images; // ID:BASE:BSS:PREFIX, a REL image inside the main core (Kit 07 images)
+    std::string idle;                    // ADDR:SDA, the OS idle loop (game profile)
     std::string disc;      // disc image or bare .dol (required)
     std::string eop;       // Eye of Providence library (required, no fallback)
     std::string eop_dir;   // session output directory
@@ -132,6 +139,7 @@ Options parse_options(int argc, char** argv) {
         if (a == "--core") o.core = need("--core");
         else if (a == "--rel-core") o.rel_cores.push_back(need("--rel-core"));
         else if (a == "--rel-image") o.rel_images.push_back(need("--rel-image"));
+        else if (a == "--idle") o.idle = need("--idle");
         else if (a == "--disc") o.disc = need("--disc");
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
@@ -153,6 +161,8 @@ Options parse_options(int argc, char** argv) {
                 "  --eop-dir DIR     EoP session output directory (default eop-session)\n"
                 "  --rel-core ID:BASE:BSS:PATH    a REL module's lifted core in its own file\n"
                 "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (Kit 07 images, e.g. rel5_)\n"
+                "  --idle ADDR:SDA   the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
+                "                    guest time moves to the next event while it would spin on an empty run queue\n"
                 "  --save-dir DIR    memory-card folder (default saves)\n"
                 "  --card-a FILE     slot A memory-card image (default <save-dir>/GBTE70-A.raw)\n"
                 "  --frames N        stop after N video fields\n"
@@ -189,7 +199,7 @@ struct SagasLivePad {
 typedef void (*SagasLiveInput)(const SagasLivePad*);
 // Host statistics for the renderer's performance overlay (sagas_gx_host_stats).
 struct SagasHostStats {
-    double emu_seconds, speed, cpu_busy, gpu_wait, idle_skip;
+    double emu_seconds, speed, cpu_busy, idle_skip;
     char scene[96];
     unsigned long long field;
     int rec_segment;
@@ -318,6 +328,12 @@ class EopSession {
 
     // Drained on the CPU thread: draw-done count and executed tokens.
     std::atomic<uint32_t> finish_done{0};
+    // Draw-done / token requests the host published (counted by the stream
+    // tap, CPU thread) against what the renderer executed: BEY_TRACE_FIN.
+    uint32_t fin_req = 0, tok_req = 0;
+    uint64_t display_copies = 0;                 // EFB -> XFB copies: one per game picture
+    uint32_t copy_src_wh = 0, copy_go = 0;        // BEY_TRACE_FIN: the last copy's source size and trigger
+    std::atomic<uint32_t> tok_done{0};
     struct Token { uint32_t value; bool irq; };
     std::vector<Token> take_tokens() {
         std::lock_guard<std::mutex> lock(token_mu_);
@@ -329,8 +345,11 @@ class EopSession {
   private:
     static void token_cb(void* user, uint32_t token, int irq, uint64_t) {
         EopSession* e = static_cast<EopSession*>(user);
-        std::lock_guard<std::mutex> lock(e->token_mu_);
-        e->tokens_.push_back({token & 0xFFFFu, irq != 0});
+        {
+            std::lock_guard<std::mutex> lock(e->token_mu_);
+            e->tokens_.push_back({token & 0xFFFFu, irq != 0});
+        }
+        e->tok_done.fetch_add(1, std::memory_order_release);
     }
     static void finish_cb(void* user) {
         static_cast<EopSession*>(user)->finish_done.fetch_add(1, std::memory_order_release);
@@ -344,7 +363,13 @@ class EopSession {
             case bey::kGxFifoBytes: ++e->tap_fifo_records; e->tap_fifo_bytes += cmds[i].a; break;
             case bey::kGxDraw: ++e->tap_draw_records; break;
             case bey::kGxXf: case bey::kGxXfIndexed: ++e->tap_xf_records; break;
-            case bey::kGxBp: ++e->tap_bp_records; break;
+            case bey::kGxBp:
+                ++e->tap_bp_records;
+                if (cmds[i].a == 0x4A) e->copy_src_wh = cmds[i].b;
+                if (cmds[i].a == 0x52 && (cmds[i].b & (1u << 14))) { ++e->display_copies; e->copy_go = cmds[i].b; } // copy to XFB
+                else if (cmds[i].a == 0x45 && (cmds[i].b & 0xFFu) == 0x02u) ++e->fin_req; // draw done (the renderer's condition)
+                else if (cmds[i].a == 0x47 || cmds[i].a == 0x48) ++e->tok_req;     // PE token
+                break;
             case bey::kGxCp: ++e->tap_cp_records; break;
             default: ++e->tap_other_records; break;
             }
@@ -438,6 +463,11 @@ struct Machine {
     u64 fields = 0;              // video fields presented
     u64 xfb_flips = 0;           // game frames: presented fields with new draws
     u64 draws_at_present = 0;
+    u64 copies_at_present = 0;
+    u32 idle_pc = 0;             // the SDK idle loop's first instruction (0: profile gave none)
+    s32 idle_sda = 0;            // its run-queue word, relative to r13
+    u32 scene_rel = 0;           // the REL image last run (5 menus/hall, 4 battle; 0 none yet)
+    FILE* frame_log = nullptr;   // BEY_FRAME_LOG: one line per game picture (DEV timing)
     u64 idle_skipped = 0;        // guest cycles skipped by the idle-loop skip
     double slept = 0;            // wall seconds spent pacing (sleeping)
     std::vector<Event> events;   // kept unsorted; scanned for the minimum
@@ -622,7 +652,7 @@ struct Machine {
                       cpu.gpr[31], double(now) / double(kCpuHz), (unsigned long long)fields,
                       word_at(0x802A2CB0u), word_at(0x802A3090u), word_at(0x802A3094u), word_at(0x80036564u),
                       cpu.gpr[13]);
-        if (const char* dump = std::getenv("BEY_DUMP_RAM")) { // diagnostics: guest RAM at the stop
+        if (const char* dump = BENV("BEY_DUMP_RAM")) { // diagnostics: guest RAM at the stop
             if (FILE* f = std::fopen(dump, "wb")) {
                 std::fwrite(ram, 1, kRamSize, f);
                 std::fclose(f);
@@ -735,7 +765,7 @@ void mc_select(Machine& m, bool on) {
         m.mc_pos = 0;
         return;
     }
-    static const bool trace = std::getenv("BEY_TRACE_MC") != nullptr;
+    static const bool trace = BENV("BEY_TRACE_MC") != nullptr;
     if (trace && m.mc_cmd != 0x83 && m.mc_cmd != 0x89)
         std::fprintf(stderr, "[mc] cmd=%02x addr=%06x bytes=%u t=%.4f pc=%08x\n", m.mc_cmd, m.mc_addr, m.mc_pos,
                      double(m.now) / double(kCpuHz), m.cpu.pc);
@@ -777,7 +807,7 @@ u8 ipl_byte(Machine& m, u8 in) {
     if (m.ipl_cmd_bytes < 4) {
         m.ipl_cmd = (m.ipl_cmd << 8) | in;
         if (++m.ipl_cmd_bytes == 4) {
-            if (std::getenv("BEY_TRACE_IPL"))
+            if (BENV("BEY_TRACE_IPL"))
                 std::fprintf(stderr, "[ipl] cmd=%08x wr=%d addr=%06x t=%.4f\n", m.ipl_cmd, (m.ipl_cmd >> 31) & 1,
                              (m.ipl_cmd >> 6) & 0x1FFFFFFu, double(m.now) / double(kCpuHz));
             wr32be(m.sram, rtc_seconds_since_2000(m.now));
@@ -821,7 +851,7 @@ u8 ipl_byte(Machine& m, u8 in) {
         const u32 off = addr + m.ipl_cursor++;
         if (addr >= 0x1FCF00 && addr < 0x1FCF00 + 0x3000 && off >= 0x1FCF00 && off < 0x1FCF00 + 0x3000) {
             const u8 b = m.ipl_font[off - 0x1FCF00];
-            if (std::getenv("BEY_TRACE_FONT") && (m.ipl_cursor <= 16 || (m.ipl_cursor & 0xFF) == 1))
+            if (BENV("BEY_TRACE_FONT") && (m.ipl_cursor <= 16 || (m.ipl_cursor & 0xFF) == 1))
                 std::fprintf(stderr, "[font] block=%06x cur=%u b=%02x\n", addr, m.ipl_cursor - 1, b);
             return b;
         }
@@ -1193,8 +1223,26 @@ void vi_update_irq(Machine& m) {
 
 void vi_present(Machine& m) {
     gx_flush(m);
-    // A game frame is a presented field with new draws since the last one.
-    if (m.lift_draws != m.draws_at_present) ++m.xfb_flips;
+    // A game picture is a display copy (EFB -> XFB) since the last present;
+    // a game can spread one picture's draws over two fields.
+    if (m.eop.display_copies != m.copies_at_present) {
+        m.copies_at_present = m.eop.display_copies;
+        ++m.xfb_flips;
+        if (m.frame_log) // field, monotonic ns at the present, REL image, draws in the picture
+            std::fprintf(m.frame_log, "%llu %lld %u %llu\n", (unsigned long long)m.fields,
+                         (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count(),
+                         m.scene_rel, (unsigned long long)(m.lift_draws - m.draws_at_present));
+    }
+    if (const char* r = BENV("BEY_TRACE_FIN")) { // diagnostics: "LO:HI" fields, GPU sync state per field
+        static unsigned long long lo = std::strtoull(r, nullptr, 10), hi = std::strchr(r, ':') ? std::strtoull(std::strchr(r, ':') + 1, nullptr, 10) : ~0ull;
+        if (m.fields >= lo && m.fields <= hi)
+            std::fprintf(stderr, "[fin] field=%llu draw-done %u/%u tokens %u/%u copies %llu (src %ux%u go %06x xfb %08x) draws %llu pc=%08x lr=%08x\n",
+                         (unsigned long long)m.fields, m.eop.finish_done.load(), m.eop.fin_req, m.eop.tok_done.load(),
+                         m.eop.tok_req, (unsigned long long)m.eop.display_copies, (m.eop.copy_src_wh & 0x3FFu) + 1,
+                         ((m.eop.copy_src_wh >> 10) & 0x3FFu) + 1, m.eop.copy_go, vi_xfb_top(m), (unsigned long long)m.lift_draws,
+                         m.cpu.pc, m.cpu.lr);
+    }
     m.draws_at_present = m.lift_draws;
     m.xfb_address = vi_xfb_top(m);
     if (m.xfb_address) m.eop.present(m.xfb_address);
@@ -1304,7 +1352,7 @@ void si_poll(Machine& m) {
             static bool replay_loaded = false;
             if (!replay_loaded) {
                 replay_loaded = true;
-                if (const char* path = std::getenv("BEY_PAD_REPLAY")) {
+                if (const char* path = BENV("BEY_PAD_REPLAY")) {
                     if (FILE* f = std::fopen(path, "r")) {
                         long long a, b, c, d;
                         while (std::fscanf(f, "%lld %llx %lld %lld", &a, &b, &c, &d) == 4) replay.push_back({a, b, c, d});
@@ -1319,7 +1367,7 @@ void si_poll(Machine& m) {
                     if (u64(r[0]) > m.fields) break;
                     pad.buttons = u32(r[1]); pad.x = s32(r[2]); pad.y = s32(r[3]);
                 }
-            if (const char* rec = std::getenv("BEY_PAD_RECORD")) {
+            if (const char* rec = BENV("BEY_PAD_RECORD")) {
                 static u32 last_b = 0; static s32 last_x = 0, last_y = 0;
                 if (pad.buttons != last_b || pad.x != last_x || pad.y != last_y) {
                     if (FILE* f = std::fopen(rec, "a")) {
@@ -1331,7 +1379,7 @@ void si_poll(Machine& m) {
             }
             // Diagnostics: BEY_PAD_SCRIPT="FIELD:BUTTONS:FIELDS,..." holds
             // buttons (hex) from a field for a number of fields (headless runs).
-            if (const char* s = std::getenv("BEY_PAD_SCRIPT")) {
+            if (const char* s = BENV("BEY_PAD_SCRIPT")) {
                 for (const char* p = s; *p;) {
                     char* e = nullptr;
                     const u64 at = std::strtoull(p, &e, 10);
@@ -1521,7 +1569,7 @@ u16 mmio_read16(Machine& m, u32 addr) {
         if (off == 0x3C) return 0;
         if (off < 0x30 && off % 12 == 4) { // INBUFH (its high half): reading it takes the poll data
             m.si_sr &= ~(0x20u << (8 * (3 - off / 12)));
-            if (std::getenv("BEY_TRACE_PAD") && (m.mmio[addr / 2] & 0x1F7F))
+            if (BENV("BEY_TRACE_PAD") && (m.mmio[addr / 2] & 0x1F7F))
                 std::fprintf(stderr, "[padread] field=%llu ch=%u inbufh=%04x%04x pc=%08x\n", (unsigned long long)m.fields,
                              off / 12, m.mmio[addr / 2], m.mmio[addr / 2 + 1], m.cpu.pc);
         }
@@ -1590,13 +1638,13 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
         if (off >= 0x30 && off < 0x40) vi_update_irq(m);
         break;
     case 0x3000: // PI
-        if (std::getenv("BEY_TRACE_IRQ"))
+        if (BENV("BEY_TRACE_IRQ"))
             std::fprintf(stderr, "[piwr] t=%.4f off=%02x v=%04x pc=%08x cause_before=%05x\n", double(m.now) / double(kCpuHz), off, v, m.cpu.pc, m.pi_cause);
         if (off == 0x00) m.pi_cause &= ~(u32(v) << 16); // write-1-to-acknowledge, high half
         if (off == 0x02) m.pi_cause &= ~u32(v);
         if (off == 0x04) m.pi_mask = (m.pi_mask & 0xFFFF) | (u32(v) << 16);
         if (off == 0x06) {
-            if (std::getenv("BEY_TRACE_PIMASK") && (m.pi_mask ^ v) & 0x4) {
+            if (BENV("BEY_TRACE_PIMASK") && (m.pi_mask ^ v) & 0x4) {
                 std::fprintf(stderr, "[pimask] %05x -> %04x pc=%08x lr=%08x t=%.4f osmask=%08x usermask=%08x\n", m.pi_mask, v,
                              m.cpu.pc, m.cpu.lr, double(m.now) / double(kCpuHz), rd32be(m.ram + 0xC4), rd32be(m.ram + 0xC8));
                 m.dump_stack();
@@ -1752,7 +1800,7 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
                 if (v & 0x8) c &= ~0x8u;                        // AIINT: write 1 to clear
                 if (v & 0x20) m.ai_scnt_base = 0;               // SCRESET
                 m.ai_ctrl = c;
-                if (std::getenv("BEY_TRACE_AI"))
+                if (BENV("BEY_TRACE_AI"))
                     std::fprintf(stderr, "[ai] AICR %08x -> %08x (wrote %04x) scnt=%u t=%.6f\n", old, c, v, m.ai_scnt_base,
                                  double(m.now) / double(kCpuHz));
                 if ((old ^ c) & 0x1) m.dtk_last_cycle = m.now;  // streaming starts/stops now
@@ -2037,7 +2085,7 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
         stub_limit = (m.module->code[0].begin >= kRamBase) ? (m.module->code[0].begin - kRamBase) : 0x1000;
     if (vec0 >= stub_limit) return false;
     u32 pc = vec0;
-    const bool trace = std::getenv("BEY_TRACE_VEC") != nullptr;
+    const bool trace = BENV("BEY_TRACE_VEC") != nullptr;
     for (int step = 0; step < 100000; ++step) {
         const uint8_t* pp = m.ram_ptr(pc + kRamBase, 4);
         if (!pp) m.loud_stop("vector stub fetch outside RAM", pc);
@@ -2345,7 +2393,7 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
         if (next_pc >= stub_limit) {
             // Back in real addresses: the lifted dispatcher runs from here.
             cpu->pc = next_pc + kRamBase;
-            if (std::getenv("BEY_TRACE_VEC"))
+            if (BENV("BEY_TRACE_VEC"))
                 std::fprintf(stderr, "[vec] exit to lifted pc=%08x lr=%08x srr0=%08x srr1=%08x steps=%d\n", cpu->pc,
                              cpu->lr, cpu->srr0, cpu->srr1, step);
             return true;
@@ -2429,7 +2477,7 @@ void fire_events(Machine& m) {
                 ++m.fields;
                 if (m.opt.status_every && m.fields % m.opt.status_every == 0) {
                     const uint8_t* polled = m.ram_ptr(m.cpu.gpr[31], 2);
-                    if (std::getenv("BEY_TRACE_FONT")) {
+                    if (BENV("BEY_TRACE_FONT")) {
                         const u32 r13 = m.cpu.gpr[13];
                         const uint8_t* p1 = m.ram_ptr(r13 - 32504, 2);
                         const uint8_t* p2 = m.ram_ptr(r13 - 31512, 4);
@@ -2543,7 +2591,7 @@ void live_input(const SagasLivePad* pad) {
     }
     // Renderer window buttons use the SagasLivePad mask, which matches
     // the GC pad report bits used by si_execute.
-    if (std::getenv("BEY_TRACE_PAD") && pad->buttons != lp.buttons.load())
+    if (BENV("BEY_TRACE_PAD") && pad->buttons != lp.buttons.load())
         std::fprintf(stderr, "[pad] port %u buttons %04x stick %d,%d field %llu\n", pad->port, pad->buttons, pad->x, pad->y,
                      (unsigned long long)m.fields);
     lp.buttons.store(pad->buttons);
@@ -2586,6 +2634,215 @@ bool card_load(Machine& m, const std::string& path) {
     hashi_mc_format(m.card.data(), u32(m.card.size()), (u64(rtc_seconds_since_2000(m.now)) + 946684800ull) * 40500000ull);
     m.card_dirty = true;
     return true;
+}
+
+// ------------------------------------------------------------ huge pages
+// From the Nimbus host (hugetext / hugeram). The core's code is ~150 MiB, far
+// beyond what 4 KiB iTLB entries cover, so the CPU thread would pay
+// instruction-TLB misses all the time. Before any core code runs, the
+// 2 MiB-aligned part of each executable segment is copied out, replaced by
+// anonymous memory advised MADV_HUGEPAGE, copied back (chunks nearest the hot
+// code first, in case huge pages run short), collapsed and made read+exec
+// again: same addresses, same bytes. BEY_HUGETEXT=0 disables it (perf then
+// sees that range as anonymous memory: profile with it off to get names).
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+struct HugeText { uintptr_t seg[8][2]; int n = 0; } g_hugetext;
+int ht_phdr(dl_phdr_info* info, size_t, void* data) {
+    const uintptr_t want = uintptr_t(data);
+    bool mine = false;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        const uintptr_t lo = info->dlpi_addr + ph->p_vaddr, hi = lo + ph->p_memsz;
+        if (want >= lo && want < hi) mine = true;
+    }
+    if (!mine) return 0;
+    for (int i = 0; i < info->dlpi_phnum && g_hugetext.n < 8; ++i) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        g_hugetext.seg[g_hugetext.n][0] = info->dlpi_addr + ph->p_vaddr;
+        g_hugetext.seg[g_hugetext.n][1] = g_hugetext.seg[g_hugetext.n][0] + ph->p_memsz;
+        g_hugetext.n++;
+    }
+    return 1;
+}
+size_t ht_remap(uintptr_t seg_lo, uintptr_t seg_hi, uintptr_t anchor) {
+    const uintptr_t H = uintptr_t(2) << 20, lo = (seg_lo + H - 1) & ~(H - 1), hi = seg_hi & ~(H - 1);
+    if (hi <= lo) return 0;
+    const size_t len = hi - lo;
+    void* tmp = std::malloc(len);
+    if (!tmp) return 0;
+    std::memcpy(tmp, reinterpret_cast<void*>(lo), len);
+    if (mmap(reinterpret_cast<void*>(lo), len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) !=
+        reinterpret_cast<void*>(lo)) {
+        std::fprintf(stderr, "beyblade-gc: hugetext: remap failed\n");
+        std::abort(); // the code is gone: cannot continue
+    }
+    madvise(reinterpret_cast<void*>(lo), len, MADV_HUGEPAGE);
+    const uintptr_t a = anchor >= lo && anchor < hi ? anchor & ~(H - 1) : lo;
+    for (uintptr_t d = 0; d <= len; d += H) {
+        if (a + d < hi) std::memcpy(reinterpret_cast<void*>(a + d), static_cast<char*>(tmp) + (a + d - lo), H);
+        if (d && a >= lo + d) std::memcpy(reinterpret_cast<void*>(a - d), static_cast<char*>(tmp) + (a - d - lo), H);
+    }
+    for (uintptr_t d = 0; d <= len; d += H) {
+        if (a + d < hi) madvise(reinterpret_cast<void*>(a + d), H, MADV_COLLAPSE);
+        if (d && a >= lo + d) madvise(reinterpret_cast<void*>(a - d), H, MADV_COLLAPSE);
+    }
+    mprotect(reinterpret_cast<void*>(lo), len, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache(reinterpret_cast<char*>(lo), reinterpret_cast<char*>(hi));
+    std::free(tmp);
+    return len;
+}
+long smaps_kb(const char* key) {
+    long kb = 0;
+    if (FILE* f = std::fopen("/proc/self/smaps_rollup", "r")) {
+        char l[256];
+        const size_t k = std::strlen(key);
+        while (std::fgets(l, sizeof l, f)) if (!std::strncmp(l, key, k)) kb = std::atol(l + k);
+        std::fclose(f);
+    }
+    return kb;
+}
+// anchor: an address in the core's hottest code (its dispatcher).
+void hugetext(uintptr_t anchor) {
+    if (BENV("BEY_HUGETEXT") && !std::strcmp(BENV("BEY_HUGETEXT"), "0")) return;
+    dl_iterate_phdr(ht_phdr, reinterpret_cast<void*>(anchor));
+    size_t total = 0;
+    for (int i = 0; i < g_hugetext.n; ++i) total += ht_remap(g_hugetext.seg[i][0], g_hugetext.seg[i][1], anchor);
+    std::fprintf(stderr, "beyblade-gc: hugetext: %zu MiB of core code remapped, %ld MiB on 2 MiB pages\n", total >> 20,
+                 smaps_kb("AnonHugePages:") >> 10);
+    // Re-collapse later on an idle-priority thread (memory is usually less
+    // fragmented after startup; collapsing on the CPU thread was a hitch).
+    std::thread([] {
+        const sched_param sp{};
+        pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
+        for (int wait : {10, 50}) {
+            std::this_thread::sleep_for(std::chrono::seconds(wait));
+            const uintptr_t H = uintptr_t(2) << 20;
+            for (int i = 0; i < g_hugetext.n; ++i)
+                for (uintptr_t a = (g_hugetext.seg[i][0] + H - 1) & ~(H - 1); a + H <= g_hugetext.seg[i][1]; a += H)
+                    madvise(reinterpret_cast<void*>(a), H, MADV_COLLAPSE);
+        }
+    }).detach();
+}
+// Guest RAM on 2 MiB pages (BEY_HUGERAM=0 disables).
+void hugeram(u8* ram, size_t len) {
+    if (BENV("BEY_HUGERAM") && !std::strcmp(BENV("BEY_HUGERAM"), "0")) return;
+    const uintptr_t H = uintptr_t(2) << 20;
+    if ((uintptr_t(ram) | len) & (H - 1)) return;
+    madvise(ram, len, MADV_HUGEPAGE);
+    int ok = 0, n = 0;
+    for (uintptr_t a = uintptr_t(ram); a < uintptr_t(ram) + len; a += H, ++n)
+        ok += madvise(reinterpret_cast<void*>(a), H, MADV_COLLAPSE) == 0;
+    std::fprintf(stderr, "beyblade-gc: hugeram: %d/%d guest-RAM chunks on 2 MiB pages\n", ok, n);
+}
+
+// ------------------------------------------------------------ threads
+// Thread placement on CPUs with efficiency cores (BEY_PLACE=off disables it):
+// the CPU thread (this process's main thread) gets the highest-clocked core to
+// itself (its SMT sibling stays free), and the renderer's worker threads
+// (sagas-*) run on the efficiency cores, so the guest CPU keeps its top clock.
+// Placement is read from sysfs; a CPU with one class of core is left alone.
+struct Placement {
+    bool active = false;
+    cpu_set_t main_set, worker_set;
+    std::vector<pid_t> placed;
+};
+u32 cpu_max_khz(int cpu) {
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+    FILE* f = std::fopen(path, "r");
+    unsigned long v = 0;
+    if (f) { if (std::fscanf(f, "%lu", &v) != 1) v = 0; std::fclose(f); }
+    return u32(v);
+}
+std::vector<int> cpu_siblings(int cpu) {
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    std::vector<int> out;
+    if (FILE* f = std::fopen(path, "r")) {
+        int a = 0, b = 0;
+        char sep = 0;
+        while (std::fscanf(f, "%d", &a) == 1) {
+            b = a;
+            if (std::fscanf(f, "%c", &sep) == 1 && sep == '-') { if (std::fscanf(f, "%d", &b) != 1) b = a; sep = 0; }
+            for (int c = a; c <= b; ++c) out.push_back(c);
+            if (sep != ',' && sep != 0) break;
+        }
+        std::fclose(f);
+    }
+    return out;
+}
+Placement plan_placement() {
+    Placement p;
+    if (BENV("BEY_PLACE") && std::string(BENV("BEY_PLACE")) == "off") return p;
+    const int n = int(sysconf(_SC_NPROCESSORS_CONF));
+    std::vector<u32> khz(n);
+    u32 top = 0, low = ~0u;
+    for (int c = 0; c < n; ++c) {
+        khz[c] = cpu_max_khz(c);
+        if (khz[c]) { top = std::max(top, khz[c]); low = std::min(low, khz[c]); }
+    }
+    if (!top || low == ~0u) return p;
+    // Hybrid Intel CPUs list their core types (cpu_core = performance,
+    // cpu_atom = efficiency); low-power efficiency cores (a lower clock than
+    // the other efficiency cores) are left out. Without those lists: one class.
+    auto read_list = [](const char* path) {
+        std::vector<int> out;
+        if (FILE* f = std::fopen(path, "r")) {
+            int a = 0, b = 0;
+            char sep = 0;
+            while (std::fscanf(f, "%d", &a) == 1) {
+                b = a;
+                sep = 0;
+                if (std::fscanf(f, "%c", &sep) == 1 && sep == '-') {
+                    if (std::fscanf(f, "%d", &b) != 1) b = a;
+                    if (std::fscanf(f, "%c", &sep) != 1) sep = 0;
+                }
+                for (int c = a; c <= b; ++c) out.push_back(c);
+                if (sep != ',') break;
+            }
+            std::fclose(f);
+        }
+        return out;
+    };
+    std::vector<int> perf = read_list("/sys/devices/cpu_core/cpus"), atom = read_list("/sys/devices/cpu_atom/cpus"), eff;
+    u32 atom_top = 0;
+    for (int c : atom) if (c < n) atom_top = std::max(atom_top, khz[c]);
+    for (int c : atom) if (c < n && khz[c] * 4 >= atom_top * 3) eff.push_back(c);
+    if (eff.empty() || perf.empty()) return p; // one class of core: leave the scheduler alone
+    int best = perf[0];
+    for (int c : perf) if (khz[c] > khz[best]) best = c;
+    CPU_ZERO(&p.main_set);
+    CPU_ZERO(&p.worker_set);
+    CPU_SET(best, &p.main_set);
+    for (int c : eff) CPU_SET(c, &p.worker_set);
+    p.active = true;
+    std::fprintf(stderr, "beyblade-gc: CPU thread on cpu %d (%u MHz, sibling kept free), %zu renderer cores\n", best,
+                 khz[best] / 1000, eff.size());
+    (void)cpu_siblings;
+    return p;
+}
+// Place the main thread once and each renderer worker as it appears.
+void apply_placement(Placement& p) {
+    if (!p.active) return;
+    const pid_t self = getpid();
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return;
+    while (dirent* e = readdir(d)) {
+        const pid_t tid = pid_t(std::atoi(e->d_name));
+        if (tid <= 0 || std::find(p.placed.begin(), p.placed.end(), tid) != p.placed.end()) continue;
+        char path[64], comm[32] = {0};
+        std::snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+        if (FILE* f = std::fopen(path, "r")) { if (!std::fgets(comm, sizeof comm, f)) comm[0] = 0; std::fclose(f); }
+        if (tid == self) sched_setaffinity(tid, sizeof p.main_set, &p.main_set);
+        else if (!std::strncmp(comm, "sagas-", 6)) sched_setaffinity(tid, sizeof p.worker_set, &p.worker_set);
+        else continue;
+        p.placed.push_back(tid);
+    }
+    closedir(d);
 }
 
 // ------------------------------------------------------------ cores
@@ -2795,13 +3052,33 @@ int main(int argc, char** argv) {
     m.cpu.ram = static_cast<u8*>(mapped);
     m.ram = m.cpu.ram;
     std::memset(m.ram, 0, kRamSize);
+    hugeram(m.ram, kRamSize);
 
     // Every core: fast bodies on (they carry the Direct GX hooks), FP
     // status-result bookkeeping on the fast path, the in-place PPCSync
     // handler, and the same fixed guest-RAM window.
     for (Core& c : m.cores) wire_core_common(m, c);
+    // The core's code onto 2 MiB pages, hottest code (the dispatcher) first.
+    if (void* hot = dlsym(m.core_lib, "sagas_dispatch")) hugetext(uintptr_t(hot));
 
     if (!m.disc.load_dol_into(m.ram, error)) die(error.c_str());
+    if (!opt.idle.empty()) { // the game profile's idle loop, checked against the DOL's own code
+        const size_t c = opt.idle.find(':');
+        if (c == std::string::npos) die("--idle expects ADDR:SDA, got " + opt.idle);
+        const u32 pc = u32(std::strtoul(opt.idle.substr(0, c).c_str(), nullptr, 0));
+        const s32 sda = s32(std::strtol(opt.idle.substr(c + 1).c_str(), nullptr, 0));
+        const uint8_t* q = m.ram_ptr(pc, 12);
+        if (!q || sda < -32768 || sda > 32767) die("--idle: address outside RAM or offset out of range");
+        const u32 w0 = rd32be(q), w1 = rd32be(q + 4), w2 = rd32be(q + 8);
+        const u32 rd = (w0 >> 21) & 31;
+        if (w0 != (0x80000000u | (rd << 21) | (13u << 16) | (u32(sda) & 0xFFFFu)) || // lwz rD,SDA(r13)
+            w1 != (0x28000000u | (rd << 16)) ||                                        // cmplwi rD,0
+            w2 != 0x4182FFF8u)                                                          // beq ADDR
+            die("--idle: the code at that address is not the SDK idle loop (lwz rD,SDA(r13); cmplwi rD,0; beq)");
+        m.idle_pc = pc;
+        m.idle_sda = sda;
+        std::fprintf(stderr, "beyblade-gc: idle loop %08x (run queue r13%+d)\n", pc, sda);
+    }
     if (!m.disc.write_boot_info(m.ram, kRamSize, u32(m.aram.size()), error)) die(error.c_str());
 
     // SRAM defaults (language, sound mode, ...): the IPL exposes these
@@ -2864,12 +3141,19 @@ int main(int argc, char** argv) {
     // through live_input).
     for (auto& p : m.pads) p = PadState{};
 
+    if (const char* fl = BENV("BEY_FRAME_LOG")) { // DEV timing: one line per game picture
+        m.frame_log = std::fopen(fl, "w");
+        if (!m.frame_log) die(std::string("cannot write BEY_FRAME_LOG ") + fl);
+        std::setvbuf(m.frame_log, nullptr, _IOFBF, 1 << 20);
+    }
     m.schedule(EV_VI, kViHalfLineCycles);
+    Placement placement = plan_placement();
+    apply_placement(placement);
     const auto wall_start = std::chrono::steady_clock::now();
     u64 last_pc = 0;
     int same_pc_slices = 0;
     std::vector<u32> watch_pcs;
-    if (const char* w = std::getenv("BEY_WATCH_PC")) {
+    if (const char* w = BENV("BEY_WATCH_PC")) {
         std::string s = w;
         for (size_t i = 0; i <= s.size();) {
             const size_t j = s.find(',', i);
@@ -2905,7 +3189,7 @@ int main(int argc, char** argv) {
             if (m.opt.trace_exi > 0 && (m.pi_cause & Machine::PI_EXI))
                 std::fprintf(stderr, "[pi] delivering cause=%05x mask=%05x pc=%08x\n", m.pi_cause, m.pi_mask, m.cpu.pc);
             static int irq_trace = -1;
-            if (irq_trace < 0) irq_trace = std::getenv("BEY_TRACE_IRQ") ? 60 : 0;
+            if (irq_trace < 0) irq_trace = BENV("BEY_TRACE_IRQ") ? 60 : 0;
             if (irq_trace > 0) {
                 --irq_trace;
                 std::fprintf(stderr, "[irq] t=%.4f pc=%08x cause=%05x mask=%05x msr=%08x\n",
@@ -2931,6 +3215,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[watchpc] pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x t=%.3f\n", u32(before_pc),
                              m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], double(m.now) / double(kCpuHz));
         const size_t ci = core_for_pc(m, m.cpu.pc);
+        if (ci) m.scene_rel = m.cores[ci].rel_id;
         use_core_gx(m, ci);
         if (!m.cores[ci].module->execute(&m.cpu, m.cpu.pc)) {
             auto word_at = [&](u32 guest) -> u32 {
@@ -2944,7 +3229,7 @@ int main(int argc, char** argv) {
                           word_at(kRamBase + 0xC0u), word_at(kRamBase + 0x3000u), word_at(kRamBase + 0x3004u),
                           word_at(0x802A2CB0u), word_at(0x802A3090u), word_at(0x80036564u));
             m.dump_stack();
-            if (const char* dump = std::getenv("BEY_DUMP_RAM")) { // diagnostics: guest RAM at the stop
+            if (const char* dump = BENV("BEY_DUMP_RAM")) { // diagnostics: guest RAM at the stop
                 if (FILE* f = std::fopen(dump, "wb")) {
                     std::fwrite(m.ram, 1, kRamSize, f);
                     std::fclose(f);
@@ -2959,11 +3244,23 @@ int main(int argc, char** argv) {
         m.cpu.timebase = m.tb_base + m.now / kTbRatio;        // timebase runs at CPU/12
         gx_flush(m);  // the slice's typed records reach the renderer
         pe_poll(m);
-        if (std::getenv("BEY_TRACE_SLICE"))
+        if (BENV("BEY_TRACE_SLICE"))
             std::fprintf(stderr, "[slice] t=%.4f pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x r31=%08x\n",
                          double(m.now) / double(kCpuHz), m.cpu.pc, m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5],
                          m.cpu.gpr[31]);
 
+        // The SDK idle loop with interrupts on, nothing pending and an empty run
+        // queue would only spin until the next event: go there now.
+        if (m.idle_pc && m.cpu.pc == m.idle_pc && (m.cpu.msr & kMsrEE) && !(m.pi_cause & m.pi_mask) &&
+            !m.dec_pending) {
+            const uint8_t* q = m.ram_ptr(m.cpu.gpr[13] + u32(m.idle_sda), 4);
+            const u64 nxt = m.next_event_at();
+            if (q && !rd32be(q) && nxt != UINT64_MAX && nxt > m.now) {
+                m.idle_skipped += nxt - m.now;
+                m.now = nxt;
+                m.cpu.timebase = m.tb_base + m.now / kTbRatio;
+            }
+        }
         if (m.cpu.pc == last_pc && (m.cpu.msr & kMsrEE)) {
             if (++same_pc_slices > 200) {
                 // The guest is spinning (usually on an interrupt it has
@@ -2984,9 +3281,9 @@ int main(int argc, char** argv) {
             last_pc = m.cpu.pc;
         }
 
-        if (!opt.uncapped && opt.frames == 0) {
-            // Pace wall time to guest time roughly; uncapped and
-            // frame-limited runs go flat out (a --seconds limit still paces).
+        if (!opt.uncapped) {
+            // Pace wall time to guest time; only --uncapped runs go flat out
+            // (--frames and --seconds are stop conditions, not speed settings).
             // Paced against a moving origin: when the guest falls more than
             // 100 ms behind (startup, shader builds), the debt is dropped
             // instead of being run off at full speed.
@@ -3012,6 +3309,7 @@ int main(int argc, char** argv) {
             const auto t = std::chrono::steady_clock::now();
             const double dt = std::chrono::duration<double>(t - last_t).count();
             if (dt >= 1.0) {
+                apply_placement(placement); // renderer workers that appeared since
                 const double emu = double(m.now - last_now) / double(kCpuHz);
                 SagasHostStats st{};
                 st.emu_seconds = double(m.now) / double(kCpuHz);
@@ -3023,8 +3321,9 @@ int main(int argc, char** argv) {
                 m.eop.host_stats(st);
                 // Headroom: the speed the CPU thread could sustain unpaced.
                 if (st.cpu_busy > 0.01) m.eop.max_speed(st.speed / st.cpu_busy);
-                if (std::getenv("BEY_TRACE_PERF"))
-                    std::fprintf(stderr, "[perf] fps=%.1f vps=%.1f speed=%.3f cpu=%.2f idle=%.2f\n",
+                if (BENV("BEY_TRACE_PERF"))
+                    std::fprintf(stderr, "[perf] field=%llu rel=%u fps=%.1f vps=%.1f speed=%.3f cpu=%.2f idle=%.2f\n",
+                                 (unsigned long long)m.fields, m.scene_rel,
                                  double(m.xfb_flips - last_flips) / dt, double(m.fields - last_fields) / dt, st.speed,
                                  st.cpu_busy, st.idle_skip);
                 last_t = t; last_now = m.now; last_fields = m.fields; last_flips = m.xfb_flips;
@@ -3034,7 +3333,8 @@ int main(int argc, char** argv) {
     }
 
     card_flush(m);
-    if (std::getenv("BEY_THREADS")) {
+    if (m.frame_log) std::fclose(m.frame_log);
+    if (BENV("BEY_THREADS")) {
         // SDK OSThread: context 0x000 (gpr at 0, lr 0x84, srr0 0x198), state 0x2C8 (u16),
         // suspend 0x2CC, priority 0x2D0, queue 0x2DC, linkActive.next 0x2FC.
         u32 th = rd32be(m.ram + 0xDC);

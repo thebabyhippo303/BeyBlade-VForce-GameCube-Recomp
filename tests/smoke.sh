@@ -26,6 +26,8 @@ LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 timeout 180 ./build/beyblade-gc \
   --core "$CORE" --disc "$DISC" --eop "$EOP_LIB" \
+  --rel-image "5:0x8040BC40:0x804740C0:rel5_" --rel-image "4:0x8040BC40:0x804489A0:rel4_" \
+  --idle 0x8004F0B4:-31416 \
   --eop-dir "$PWD/smoke-out/eop" \
   --save-dir "$PWD/smoke-out/saves" \
   --frames "$FRAMES" --uncapped --seconds 150 \
@@ -33,7 +35,8 @@ timeout 180 ./build/beyblade-gc \
   >"$LOG" 2>&1 || { cat "$LOG"; echo "smoke: host exited non-zero" >&2; exit 1; }
 cat "$LOG"
 grep -q "stopped after $FRAMES fields" "$LOG" || { echo "smoke: frame limit not reached" >&2; exit 1; }
-if grep -q "no lifted function\|unmapped address\|untranslated instruction\|unsupported" "$LOG"; then
+# (the host's own lines only: the renderer logs harmless "... unsupported" notes, e.g. GPU timestamps)
+if grep -q "^beyblade-gc: .*\(no lifted function\|unmapped address\|untranslated instruction\)\|^\[di\] unsupported command\|unsupported vector stub" "$LOG"; then
   echo "smoke: a loud stop fired (see log above)" >&2
   exit 1
 fi

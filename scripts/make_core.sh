@@ -14,6 +14,9 @@
 # and linked into the same .so with its symbols prefixed (rel5_, rel4_); the
 # host selects them with --rel-image ID:BASE:BSS:PREFIX.
 #
+# The core is compiled at -O2 (BEY_OPT=O0..O3 overrides; the lifter's own
+# default is O0, a debugging build).
+#
 # Inputs decided by tools, not by eye: the lifter reads the disc, finds the
 # functions and refuses (non-zero exit) if any reached instruction is
 # unsupported. Two runs of the same inputs produce byte-identical source
@@ -43,7 +46,7 @@ if [ -e "$OUT" ]; then
   exit 1
 fi
 echo "make_core: lifting $DISC (Nimbus Lifter $(git -C "$LIFTER" rev-parse --short HEAD 2>/dev/null || echo local)) -> $OUT"
-(cd "$WORK" && "$LIFTER/nimbus-lift" --profile "$WORK/lift-profile.json" --input "$DISC" --out "$OUT" --compile --jobs "${JOBS:-4}")
+(cd "$WORK" && "$LIFTER/nimbus-lift" --profile "$WORK/lift-profile.json" --input "$DISC" --out "$OUT" --compile --opt "${BEY_OPT:-O2}" --jobs "${JOBS:-$(nproc)}")
 
 python3 - "$OUT/result.json" <<'PY'
 import json, sys

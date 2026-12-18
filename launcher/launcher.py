@@ -14,6 +14,7 @@ changes the same files.
   launcher.py --check    print what is ready and what is missing (no window)
 """
 import json
+import re
 import os
 import subprocess
 import sys
@@ -56,6 +57,10 @@ def load_settings():
         s.update(json.loads(SETTINGS.read_text()))
     except (OSError, ValueError):
         pass
+    if not s.get("disc"):  # the disc setup.sh staged, as run.sh uses it
+        staged = sorted([*(WORK / "disc").glob("*.iso"), *(WORK / "disc").glob("*.gcm")])
+        if staged:
+            s["disc"] = str(staged[0])
     return s
 
 
@@ -66,7 +71,9 @@ def save_settings(s):
 
 def find_eop():
     cands = [os.environ.get("EOP_LIB", ""),
-             *sorted(map(str, WORK.glob("eye-of-providence-*-linux-x86_64/lib/libsagas_live_graphics.so")), reverse=True),
+             # the newest downloaded release first (version order: 0.1.10 after 0.1.9)
+             *sorted(map(str, WORK.glob("eye-of-providence-*-linux-x86_64/lib/libsagas_live_graphics.so")),
+                     key=lambda p: [int(n) for n in re.findall(r"\d+", Path(p).parents[1].name)], reverse=True),
              str(WORK / "eye-of-providence/build/renderer/base/native/sagas/libsagas_live_graphics.so"),
              str(Path.home() / "eye-of-providence-public/build/renderer/base/native/sagas/libsagas_live_graphics.so")]
     return next((Path(c) for c in cands if c and Path(c).is_file()), None)
@@ -91,6 +98,14 @@ def core_symbols_ok(core):
 def find_core():
     cores = sorted((WORK / "ppc" / "native").glob("*.so"))
     return cores[0] if cores and core_symbols_ok(cores[0]) else None
+
+
+def lift_optimization():
+    """The compiler optimisation of the lift in work/ppc ("O0".."O3"), or None if unknown."""
+    try:
+        return json.loads((WORK / "ppc" / "result.json").read_text()).get("optimization")
+    except (OSError, ValueError):
+        return None
 
 
 def renderer_name(lib):
@@ -123,7 +138,9 @@ def status(settings):
         "disc": (disc_ok, disc_msg),
         "renderer": (eop is not None, renderer_name(eop) if eop else "Eye of Providence not installed (Set up)"),
         "host": (host.is_file(), "built" if host.is_file() else "not built (Set up)"),
-        "game": (core is not None, "lifted: one core (main.dol + menu.rel + battle.rel)" if core else
+        "game": (core is not None, ("lifted: one core (main.dol + menu.rel + battle.rel)" if lift_optimization() == "O2"
+                                    else f"lifted at -{lift_optimization() or 'O?'}, a slow build: remove work/ppc, then Set up"
+                                    ) if core else
                  "an older lift: remove work/ppc, then Set up"
                  if any((WORK / "ppc" / "native").glob("*.so")) else "not lifted yet (Set up)"),
     }
@@ -145,7 +162,7 @@ def write_renderer_settings(s):
     merge(EOP_USER / "settings.ini", {"scale": int(s["scale"]), "fullscreen": int(bool(s["fullscreen"])),
                                       "vsync": int(bool(s["vsync"])), "audio_volume": int(s["volume"])})
     rows = int(bool(s["overlay"]))
-    merge(EOP_USER / "performance.ini", {"fps": rows, "speed": rows, "maximum": rows, "load": rows})
+    merge(EOP_USER / "performance.ini", {k: rows for k in ("fps", "speed", "maximum", "load", "frametime", "vi", "resolution")})
 
 
 def check_main():

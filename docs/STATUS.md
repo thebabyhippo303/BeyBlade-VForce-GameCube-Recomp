@@ -1,10 +1,51 @@
-# Status — 2026-12-17 (first natively played fight; AX/MusyX audio frames)
+# Status — 2026-12-18 (performance pass: 60 FPS in battle; EoP 0.1.2)
 
 A fight has been played natively: launch, collisions, both Bit-Beast attacks
 and a Sleep Out result, driven live with keys in the EoP window on the laptop
 (computer use, run `fight4`, direct host run of the current tree; pictures and
 the launch clip are kept in the work folder, not in this repo). This was a
 direct host run, not the launcher or a package, so it is not release proof.
+
+## Performance pass — 2026-12-18
+
+- Measured on the laptop with the Eye of Providence 0.1.2 release, the `-O2`
+  core and the recorded 21,000-field route (README "Performance" has the
+  tables). Real speed: stadium 59.7 FPS average, 1% low 52.5 (before:
+  37.1 / 5.4); battle intro 59.0 (before: 28.2, 5–6 FPS in its worst
+  stretch). Uncapped: whole route 400 FPS average, 1% low 201 (before:
+  43.6 / 7.4).
+- The crawl at transitions was the renderer's original-texture cache
+  (fixed 64 MiB in EoP ≤ 0.1.1; this battle needs about 390 MiB). Fixed in
+  Eye of Providence and released as v0.1.2 (EoP commit `0f2509e`, 69/69
+  tests, trial scene pixel-identical to 0.1.1); `build_eop.sh` pins it.
+- Host: idle-loop skip (`--idle`, set by `run.sh`), CPU thread on its own
+  P-core with the renderer on the E-cores, core code and guest RAM on
+  2 MiB pages when the kernel has them (no measurable gain on this laptop),
+  cached `BEY_*` switches, frame log (`BEY_FRAME_LOG`) and GPU-sync trace
+  (`BEY_TRACE_FIN`). `--frames` / `--seconds` no longer turn pacing off.
+- Lift: `make_core.sh` compiles at `-O2` (5× the `-O0` core's uncapped FPS).
+  An `-O2` lift on the gaming desktop is byte-identical to the laptop's
+  (`GBTE70.so` `c0fc7ba0…`).
+- The overlay's FPS row counts XFB address swaps and shows 30 where the game
+  makes 60 pictures (one 640×448 copy per field, same XFB); the README
+  tables count copies.
+- Fixed: `run.sh` and the launcher picked the oldest downloaded renderer
+  when several were present; both now take the newest version.
+- Fixed: `setup.sh` kept any existing lift, so a work folder set up before
+  this pass kept the slow `-O0` core; it now stops and says to remove
+  `work/ppc` when the lift is not what `make_core.sh` builds (`-O2`), and
+  the launcher shows such a lift as "a slow build". The launcher now uses
+  the disc `setup.sh` staged when none was chosen (as `run.sh` already
+  did). `tests/smoke.sh` passes the one-core arguments and no longer fails
+  on the renderer's harmless "Timestamp queries unsupported" note.
+- Through the real launcher (laptop, work folder brought up to date with
+  `setup.sh`: EoP 0.1.2 download, `-O2` core, staged disc; 2×, overlay on,
+  the recorded route on the pad): stadium 59.7 FPS average, 1% low 52.4;
+  overlay Speed 100%, Max 253%; closing the window stopped the host cleanly
+  ("renderer window closed", `fifo_records=0`), the card was written and
+  the launcher showed "Game closed".
+- Not measured: Windows, Android, PGO/BOLT. Uncapped, the renderer (GX
+  thread ~97%, GPU thread 100%) is now the limit, not the CPU thread.
 
 ## Verified
 
@@ -84,7 +125,8 @@ direct host run, not the launcher or a package, so it is not release proof.
   bar on the window feed), Bit-Beasts on both sides, Sleep Out results,
   then a consolation rematch; BP went 1000 → 1040.
 
-- Launcher and scripts (on the laptop, EoP 0.1.1 release library): the GTK
+- Launcher and scripts (on the laptop, EoP 0.1.1 release library at the
+  time): the GTK
   launcher shows disc / renderer / host / game ready with the disc's banner
   as cover; PLAY starts the game through `scripts/run.sh` with the chosen
   settings written to the renderer's `settings.ini` / `performance.ini`;

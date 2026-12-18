@@ -34,7 +34,16 @@ if [ $# -gt 0 ]; then
   echo "== disc"
   DISC="$(python3 -I "$ROOT/scripts/beydisc.py" import "$1")"
   echo "== lift (Nimbus Lifter Kit 07, pinned)"
-  if ls "$WORK"/ppc/native/*.so >/dev/null 2>&1; then echo "setup: cores already lifted in $WORK"; else "$ROOT/scripts/make_core.sh" "$DISC"; fi
+  if ls "$WORK"/ppc/native/*.so >/dev/null 2>&1; then
+    # an existing lift is kept only when it is what make_core.sh builds today
+    OPT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("optimization", "?"))' "$WORK/ppc/result.json" 2>/dev/null || echo "?")"
+    if [ "$OPT" != "${BEY_OPT:-O2}" ]; then
+      echo "setup: $WORK/ppc was lifted at -$OPT; this version builds -${BEY_OPT:-O2} (much faster)." >&2
+      echo "setup: remove $WORK/ppc and run setup again to re-lift (a few minutes)." >&2
+      exit 1
+    fi
+    echo "setup: core already lifted in $WORK (-$OPT)"
+  else "$ROOT/scripts/make_core.sh" "$DISC"; fi
   echo "setup: done. Play with scripts/launcher.sh, or scripts/run.sh"
 else
   echo "setup: done. Give your disc to the launcher (scripts/launcher.sh) or run scripts/setup.sh DISC"

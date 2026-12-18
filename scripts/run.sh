@@ -43,7 +43,8 @@ if command -v nm >/dev/null; then
 fi
 
 if [ -z "${EOP_LIB:-}" ]; then
-  for c in "$WORK"/eye-of-providence-*-linux-x86_64/lib/libsagas_live_graphics.so \
+  # the newest downloaded release first (version order: 0.1.10 after 0.1.9)
+  for c in $(ls -d "$WORK"/eye-of-providence-*-linux-x86_64 2>/dev/null | sort -rV | sed 's|$|/lib/libsagas_live_graphics.so|') \
            "$WORK/eye-of-providence/build/renderer/base/native/sagas/libsagas_live_graphics.so" \
            "$HOME/eye-of-providence-public/build/renderer/base/native/sagas/libsagas_live_graphics.so"; do
     [ -f "$c" ] && { EOP_LIB="$c"; break; }
@@ -54,5 +55,6 @@ fi
 exec "$HOST" --core "$CORE" \
   --rel-image "5:0x8040BC40:0x804740C0:rel5_" \
   --rel-image "4:0x8040BC40:0x804489A0:rel4_" \
+  --idle 0x8004F0B4:-31416 \
   --disc "$DISC" --eop "$EOP_LIB" \
   --eop-dir "$WORK/eop" --save-dir "$WORK/saves" "$@"
