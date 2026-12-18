@@ -184,6 +184,42 @@ bool Disc::load_dol_into(uint8_t* ram, std::string& error) const {
     return true;
 }
 
+bool Disc::write_boot_info(uint8_t* ram, uint32_t ram_size, uint32_t aram_size, std::string& error) const {
+    constexpr uint32_t kBusHz = 162000000u;  // Flipper bus clock
+    constexpr uint32_t kCpuHz = 486000000u;  // Gekko clock (3 x bus)
+    uint32_t fst_addr = 0x80000000u + ram_size; // no FST (bare DOL): arena runs to the top
+    uint32_t fst_max = 0;
+    if (is_disc_) {
+        const uint8_t* b = image_.data();
+        const uint32_t fst_offset = be32(b + 0x424), fst_size = be32(b + 0x428);
+        fst_max = be32(b + 0x42C);
+        if (fst_max < fst_size) fst_max = fst_size;
+        if (uint64_t(fst_offset) + fst_size > image_.size() || fst_max > ram_size / 4) {
+            error = "disc FST does not fit";
+            return false;
+        }
+        // The apploader puts the FST at the very top of RAM (32-byte
+        // aligned, room for the disc's stated maximum) and the arena ends
+        // just below it.
+        fst_addr = (0x80000000u + ram_size - fst_max) & ~31u;
+        std::memcpy(ram + (fst_addr - 0x80000000u), b + fst_offset, fst_size);
+        std::memcpy(ram, b, 0x20); // disc header: id, maker, disc number, version, streaming
+    }
+    wr32be(ram + 0x20, 0x0D15EA5Eu); // booted through the boot ROM
+    wr32be(ram + 0x24, 1);           // boot-info version
+    wr32be(ram + 0x28, ram_size);    // physical memory size
+    wr32be(ram + 0x2C, 0x10000006u); // console type: development hardware (OSReport goes out over the UART)
+    wr32be(ram + 0x30, 0);           // ArenaLo: 0 = the SDK uses the end of the DOL
+    wr32be(ram + 0x34, fst_addr);    // ArenaHi
+    wr32be(ram + 0x38, fst_addr);    // FST location
+    wr32be(ram + 0x3C, fst_max);     // FST maximum length
+    wr32be(ram + 0xCC, 0);           // video mode: NTSC
+    wr32be(ram + 0xD0, aram_size);   // ARAM size
+    wr32be(ram + 0xF8, kBusHz);
+    wr32be(ram + 0xFC, kCpuHz);
+    return true;
+}
+
 void Disc::read_at(uint64_t disc_offset, uint8_t* dst, uint64_t length) const {
     if (disc_offset >= image_.size()) {
         std::memset(dst, 0, static_cast<size_t>(length));

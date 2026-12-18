@@ -26,13 +26,26 @@ if [ ! -x "$LIFTER/nimbus-lift" ]; then
 fi
 "$LIFTER/nimbus-lift" --verify >/dev/null
 
+# Direct GX for this title needs one change to the kit's GXBegin hook (the
+# vertex count register is r31 here, r30 in Sagas): apply it to a COPY of
+# the pinned kit and refresh that copy's checksum manifest.
+KIT="$WORK/kit07-dgx"
+if [ ! -x "$KIT/nimbus-lift" ]; then
+  rm -rf "$KIT" && cp -a "$LIFTER" "$KIT"
+  patch -d "$KIT" -p1 < "$REPO_ROOT/lift/kit07-dgx-gxbegin-countreg.patch"
+  (cd "$KIT" && f=tools/nimbus-lifter-gc/chain/dgx/mk_c18d.py &&
+   sed -i "s|^[0-9a-f]\{64\}  $f\$|$(sha256sum "$f" | cut -d' ' -f1)  $f|" SHA256SUMS)
+fi
+"$KIT/nimbus-lift" --verify >/dev/null
+cp "$REPO_ROOT/lift/dgx.json" "$REPO_ROOT/lift/lift-profile.json" "$WORK/"
+
 OUT="$WORK/ppc"
 if [ -e "$OUT" ]; then
   echo "make_core: $OUT already exists; remove it (or set BEY_WORK) to relift" >&2
   exit 1
 fi
 echo "make_core: lifting $DISC (kit $KIT_COMMIT) -> $OUT"
-"$LIFTER/nimbus-lift" --target gc --input "$DISC" --out "$OUT" --compile --jobs "${JOBS:-4}"
+(cd "$WORK" && "$KIT/nimbus-lift" --profile "$WORK/lift-profile.json" --input "$DISC" --out "$OUT" --compile --jobs "${JOBS:-4}")
 
 python3 - "$OUT/result.json" <<'PY'
 import json, sys

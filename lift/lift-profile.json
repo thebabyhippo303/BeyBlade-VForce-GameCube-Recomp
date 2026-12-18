@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "target": "gc",
+  "id": "GBTE70",
+  "options": { "gx_profile": "dgx.json" }
+}

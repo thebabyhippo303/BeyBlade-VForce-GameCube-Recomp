@@ -28,6 +28,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -38,6 +39,7 @@
 #include <deque>
 #include <dlfcn.h>
 #include <map>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -47,6 +49,7 @@
 
 #include "cpu_abi.h"
 #include "gc_disc.h"
+#include "gx_abi.h"
 #include "hashi/gc_dev.h"
 
 namespace {
@@ -54,7 +57,13 @@ namespace {
 // ---------------------------------------------------------------- timing
 constexpr u64 kCpuHz = 486000000ull;          // Gekko clock
 constexpr u64 kVIFieldCycles = kCpuHz / 60;   // one video field
-constexpr u64 kSliceCycles = 250000;          // dispatch slice budget
+constexpr u32 kLcBase = 0xE0000000u;           // Gekko locked L1 cache (LCEnable), 16 KiB scratchpad
+constexpr u32 kLcSize = 0x4000u;
+constexpr u64 kMmioAccessCycles = 60;          // an uncached Flipper register access stalls the CPU this long
+constexpr u64 kTbRatio = 12;                  // timebase/decrementer tick = bus/4 = CPU/12 (40.5 MHz)
+constexpr u64 kViHalfLineCycles = kCpuHz * 1001ull / (60000ull * 525ull); // one VI half-line
+constexpr u32 kViHalfLinesPerFrame = 1050;
+constexpr u64 kSliceCycles = 4096;            // dispatch budget cap: the core's loops leave 4096 cycles past it
 
 [[noreturn]] void die(const char* what) {
     std::fprintf(stderr, "beyblade-gc: %s\n", what);
@@ -202,8 +211,45 @@ class EopSession {
             std::fprintf(stderr, "beyblade-gc: Eye of Providence session closed during initialisation\n");
             return false;
         }
+        // Direct GX: the renderer's typed GX stream (no FIFO bytes path).
+        {
+            using GetGxApi = const bey::NimbusGxApi* (*)(uint32_t);
+            GetGxApi get_api = reinterpret_cast<GetGxApi>(dlsym(lib_, "nimbus_gx_api"));
+            gxapi_ = get_api ? get_api(bey::kGxApiVersion) : nullptr;
+            if (!gxapi_ || gxapi_->version != bey::kGxApiVersion || gxapi_->size < sizeof(bey::NimbusGxApi)) {
+                std::fprintf(stderr, "beyblade-gc: Eye of Providence does not serve the Direct GX typed API v%u "
+                                     "(this port has no FIFO path)\n", bey::kGxApiVersion);
+                return false;
+            }
+            stream_ = gxapi_->attach(gx_);
+            if (!stream_) {
+                std::fprintf(stderr, "beyblade-gc: Eye of Providence gave no typed GX stream\n");
+                return false;
+            }
+            gxapi_->set_tap(stream_, &EopSession::tap_cb, this);
+        }
+        // GPU progress: the renderer reports each executed draw-done
+        // (BP 0x45) and token (BP 0x47/0x48) on its own thread. The CPU loop
+        // turns them into PE interrupts (pe_poll).
+        {
+            using SetSync = void (*)(void*, void (*)(void*, uint32_t, int, uint64_t), void (*)(void*), void*);
+            SetSync set_sync = reinterpret_cast<SetSync>(dlsym(lib_, "sagas_gx_stream_set_sync"));
+            if (!set_sync) {
+                std::fprintf(stderr, "beyblade-gc: Eye of Providence has no stream sync callbacks\n");
+                return false;
+            }
+            set_sync(gx_, &EopSession::token_cb, &EopSession::finish_cb, this);
+        }
         return true;
     }
+    const bey::NimbusGxApi* gx_api() const { return gxapi_; }
+    bey::NimbusGxStream* gx_stream() const { return stream_; }
+    void publish() {
+        // Only when records were added since the last batch.
+        if (gxapi_ && stream_ && stream_->cmd != stream_->cmd_begin) gxapi_->publish(stream_);
+    }
+    u64 tap_fifo_records = 0, tap_draw_records = 0, tap_xf_records = 0, tap_bp_records = 0, tap_cp_records = 0,
+        tap_other_records = 0, tap_fifo_bytes = 0;
     void set_input(SagasLiveInput cb) { set_input_(gx_, cb); }
     void write_fifo(const uint8_t* bytes, size_t n) {
         while (n) {
@@ -213,25 +259,74 @@ class EopSession {
             n -= chunk;
         }
     }
-    void present(uint32_t xfb) { stream_present_(gx_, xfb & 0x1FFFFFFFu); }
-    void sync() { stream_sync_(gx_); }
+    void present(uint32_t xfb) {
+        publish();
+        stream_present_(gx_, xfb & 0x1FFFFFFFu);
+    }
+    void sync() {
+        publish();
+        stream_sync_(gx_);
+    }
     bool closed() const { return closed_(gx_) != 0; }
     void frame_count(u64 n) { frame_count_(gx_, n); }
+    void gx_draw(uint32_t op, uint32_t count, const uint8_t* verts, uint32_t bytes) {
+        if (stream_) bey::host_gx_put_draw(stream_, op, count, verts, bytes);
+    }
     void audio(int channel, const uint8_t* be_rl, unsigned frames, unsigned rate, unsigned vol_l, unsigned vol_r) {
         if (audio_push_)
             audio_push_(gx_, channel, be_rl, frames, rate, vol_l, vol_r);
     }
     void close() {
         if (gx_) {
+            publish();
+            if (gxapi_ && stream_) {
+                gxapi_->detach(gx_);
+                stream_ = nullptr;
+            }
             close_(gx_);
             gx_ = nullptr;
         }
     }
     ~EopSession() { close(); }
 
+    // Drained on the CPU thread: draw-done count and executed tokens.
+    std::atomic<uint32_t> finish_done{0};
+    struct Token { uint32_t value; bool irq; };
+    std::vector<Token> take_tokens() {
+        std::lock_guard<std::mutex> lock(token_mu_);
+        std::vector<Token> out;
+        out.swap(tokens_);
+        return out;
+    }
+
   private:
+    static void token_cb(void* user, uint32_t token, int irq, uint64_t) {
+        EopSession* e = static_cast<EopSession*>(user);
+        std::lock_guard<std::mutex> lock(e->token_mu_);
+        e->tokens_.push_back({token & 0xFFFFu, irq != 0});
+    }
+    static void finish_cb(void* user) {
+        static_cast<EopSession*>(user)->finish_done.fetch_add(1, std::memory_order_release);
+    }
+    std::mutex token_mu_;
+    std::vector<Token> tokens_;
+    static void tap_cb(void* user, uint64_t, const bey::NimbusGxCmd* cmds, uint32_t ncmds, const uint32_t*, uint32_t) {
+        EopSession* e = static_cast<EopSession*>(user);
+        for (uint32_t i = 0; i < ncmds; ++i) {
+            switch (cmds[i].type) {
+            case bey::kGxFifoBytes: ++e->tap_fifo_records; e->tap_fifo_bytes += cmds[i].a; break;
+            case bey::kGxDraw: ++e->tap_draw_records; break;
+            case bey::kGxXf: case bey::kGxXfIndexed: ++e->tap_xf_records; break;
+            case bey::kGxBp: ++e->tap_bp_records; break;
+            case bey::kGxCp: ++e->tap_cp_records; break;
+            default: ++e->tap_other_records; break;
+            }
+        }
+    }
     void* lib_ = nullptr;
     void* gx_ = nullptr;
+    const bey::NimbusGxApi* gxapi_ = nullptr;
+    bey::NimbusGxStream* stream_ = nullptr;
     void* (*graphics_open_)(const void*, unsigned, const char*, const char*) = nullptr;
     int (*loading_wait_)(void*) = nullptr;
     int (*closed_)(void*) = nullptr;
@@ -245,7 +340,7 @@ class EopSession {
 };
 
 // ------------------------------------------------------------- machine
-enum EventKind { EV_VI, EV_DEC, EV_DI_DONE, EV_MC_DONE, EV_DSP_MAIL, EV_AI_DMA, EV_ARAM_DONE };
+enum EventKind { EV_VI, EV_DEC, EV_DI_DONE, EV_MC_DONE, EV_DSP_MAIL, EV_AI_DMA, EV_ARAM_DONE, EV_AI_IT };
 struct Event {
     u64 at;
     EventKind kind;
@@ -303,16 +398,28 @@ struct Machine {
     // VI.
     bool vi_started = false;
     u32 xfb_address = 0;
+    u32 vi_half_line = 0;
 
-    // GX FIFO capture: gather-pipe bytes pending for the renderer.
-    std::vector<u8> fifo;
+    // Direct GX typed stream state (no FIFO bytes are sent to the renderer).
+    u8* gp_buf = nullptr;          // the core's gather-pipe byte buffer (sagas_gp_buf)
+    u32* gp_n = nullptr;           // sagas_gp_n
+    unsigned* gx_draw_open = nullptr; // nimbus_gx_draw_open (bytes of the open draw, 0 = none)
+    unsigned* gx_draw_raw = nullptr;  // nimbus_gx_draw_raw
+    std::vector<u8> gp_acc;        // an open draw's bytes that outgrew the core buffer, in order
+    u64 lift_draws = 0, lift_spills = 0;
     u32 cp_base = 0, cp_end = 0, cp_wptr = 0, cp_rptr = 0;
     bool cp_active = false;
     u16 pe_token = 0;
+    u16 pe_ctrl = 0;              // PE 0x0A: b0/b1 token/finish int enable, b2/b3 token/finish int status
+    u32 pe_finish_seen = 0;      // renderer draw-done reports already taken
 
     // DEC timer (SPR 22).
     bool dec_armed = false;
+    bool dec_pending = false;      // expired while EE was off: taken once EE is on
     u64 dec_deadline = 0;
+    u64 tb_base = 0;               // timebase at guest cycle 0 (OSTime of power-on)
+    u64 slice_extra = 0;           // cycles the current dispatch spent stalled on device registers
+    std::array<u8, kLcSize> lc{};  // locked-cache contents
     u32 spr_store[1024]{}; // SPRG/BAT/HID0/... backing store for host SPRs
 
     // SI pads.
@@ -342,6 +449,7 @@ struct Machine {
     u32 ipl_cmd = 0;
     int ipl_cmd_bytes = 0;
     u32 ipl_cursor = 0;
+    std::array<u8, 0x3000> ipl_font{}; // IPL ROM ANSI font region (scripts/make_ipl_font.py)
     u8 sram[0x44]{};
     char uart_line[512]{};
     int uart_n = 0;
@@ -360,7 +468,9 @@ struct Machine {
     u16 ar_info = 0, ar_mode = 1, ar_refresh = 0;
     u32 aid_start = 0;
     u16 aid_ctrl = 0, aid_left = 0;
-    u32 ai_ctrl = 0;       // AI page register 0 (32-bit view)
+    u32 ai_ctrl = 0;       // AICR: b0 PSTAT, b1 AFR (stream 48k), b2 AIINTMSK, b3 AIINT, b4 AIINTVLD, b5 SCRESET, b6 AI-DMA 32k
+    u32 ai_scnt_base = 0;  // AISCNT at ai_count_base_cycles
+    u32 ai_it = 0;         // AIIT: AIINT when AISCNT reaches it
     u64 ai_count_base_cycles = 0;
     u32 ai_volume = 0;
 
@@ -424,12 +534,35 @@ struct Machine {
         }
     }
     [[noreturn]] void loud_stop(const char* what, u32 detail) {
-        char buf[384];
+        auto word_at = [&](u32 guest) -> u32 {
+            const uint8_t* q = ram_ptr(guest, 4);
+            return q ? rd32be(q) : 0xDEADBEEFu;
+        };
+        char buf[640];
         std::snprintf(buf, sizeof buf,
-                      "%s (detail=%08x pc=%08x lr=%08x ctr=%08x r3=%08x r4=%08x r5=%08x r30=%08x r31=%08x t=%.3f fields=%llu)",
+                      "%s (detail=%08x pc=%08x lr=%08x ctr=%08x r3=%08x r4=%08x r5=%08x r30=%08x r31=%08x t=%.3f fields=%llu "
+                      "guard=%08x heapbase=%08x heapcount=%08x curheap=%08x sdabase=%08x)",
                       what, detail, cpu.pc, cpu.lr, cpu.ctr, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[30],
-                      cpu.gpr[31], double(now) / double(kCpuHz), (unsigned long long)fields);
+                      cpu.gpr[31], double(now) / double(kCpuHz), (unsigned long long)fields,
+                      word_at(0x802A2CB0u), word_at(0x802A3090u), word_at(0x802A3094u), word_at(0x80036564u),
+                      cpu.gpr[13]);
+        dump_stack();
         die(buf);
+    }
+    void dump_stack() {
+        const u32 sp = cpu.gpr[1];
+        std::fprintf(stderr, "[stack] sp=%08x chain:", sp);
+        int shown = 0;
+        for (u32 off = 0; off < 512 && shown < 16; off += 4) {
+            const uint8_t* q = ram_ptr(sp + off, 4);
+            if (!q) break;
+            const u32 v = rd32be(q);
+            if (v >= 0x80003100u && v < 0x80099000u && (v & 3) == 0) {
+                std::fprintf(stderr, " %08x", v);
+                ++shown;
+            }
+        }
+        std::fprintf(stderr, "\n");
     }
 };
 
@@ -544,10 +677,23 @@ void mc_select(Machine& m, bool on) {
     m.mc_cmd = 0;
 }
 
+#include "ipl_font_ansi.inc"
+static void make_ipl_font_block(std::array<u8, 0x3000>& block) {
+    // IPL ROM ANSI font region (ROM 0x1FCF00..0x1FFF00): the Yay0 OSFont
+    // archive the SDK's OSInitFont reads. Built by scripts/make_ipl_font.py
+    // from DejaVu Sans glyphs (Nintendo's ROM font is not used or shipped).
+    static_assert(sizeof(kIplFontAnsi) <= 0x3000, "IPL font exceeds the ROM read");
+    block.fill(0);
+    std::memcpy(block.data(), kIplFontAnsi, sizeof(kIplFontAnsi));
+}
+
 u8 ipl_byte(Machine& m, u8 in) {
     if (m.ipl_cmd_bytes < 4) {
         m.ipl_cmd = (m.ipl_cmd << 8) | in;
         if (++m.ipl_cmd_bytes == 4) {
+            if (std::getenv("BEY_TRACE_IPL"))
+                std::fprintf(stderr, "[ipl] cmd=%08x wr=%d addr=%06x t=%.4f\n", m.ipl_cmd, (m.ipl_cmd >> 31) & 1,
+                             (m.ipl_cmd >> 6) & 0x1FFFFFFu, double(m.now) / double(kCpuHz));
             wr32be(m.sram, rtc_seconds_since_2000(m.now));
             if (m.card.size() >= 20) {
                 u8 flash_id[12];
@@ -582,8 +728,16 @@ u8 ipl_byte(Machine& m, u8 in) {
         return 0;
     }
     if (addr < 0x200000 && !write) {
-        ++m.ipl_cursor;
-        return 0; // IPL ROM (fonts) is not provided; reads return zero
+        const u32 off = addr + m.ipl_cursor++;
+        if (addr >= 0x1FCF00 && addr < 0x1FCF00 + 0x3000 && off >= 0x1FCF00 && off < 0x1FCF00 + 0x3000) {
+            const u8 b = m.ipl_font[off - 0x1FCF00];
+            if (std::getenv("BEY_TRACE_FONT") && (m.ipl_cursor <= 16 || (m.ipl_cursor & 0xFF) == 1))
+                std::fprintf(stderr, "[font] block=%06x cur=%u b=%02x\n", addr, m.ipl_cursor - 1, b);
+            return b;
+        }
+        if (addr >= 0x1AFF00 && addr < 0x1FCF00)
+            m.loud_stop("IPL ROM SJIS font read (this host reports an ANSI console)", addr);
+        return 0; // rest of IPL ROM (boot code) is not provided
     }
     return 0;
 }
@@ -638,6 +792,7 @@ void dsp_set_ucode(Machine& m, int u) {
     m.ax_state = 0;
     if (u == 1) dsp_push(m, 0x8071FEEDu, false);      // DSP ROM hello
     else if (u == 2) dsp_push(m, 0x80544348u, false); // INIT hello ("DSCH")
+    else if (u == 3) dsp_push(m, 0xDCD10000u, true);  // AX microcode started: DSP_INIT
 }
 void dsp_mail_from_cpu(Machine& m, u32 mail) {
     if (m.dsp_trace_left > 0) {
@@ -680,8 +835,30 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
 }
 
 // ------------------------------------------------------------ DTK audio
+// Streaming (DTK) side: AISCNT runs at the AFR rate while PSTAT is set.
 u32 ai_rate(const Machine& m) { return (m.ai_ctrl & 0x2) ? 48000 : 32000; }
-bool ai_playing(const Machine& m) { return (m.aid_ctrl & 0x8000) != 0; }
+bool ai_playing(const Machine& m) { return (m.ai_ctrl & 0x1) != 0; }
+// AI-DMA side (DSP audio out of main RAM): its own rate bit.
+u32 aid_rate(const Machine& m) { return (m.ai_ctrl & 0x40) ? 32000 : 48000; }
+u32 ai_counter(const Machine& m) {
+    if (!ai_playing(m)) return m.ai_scnt_base;
+    return m.ai_scnt_base + u32((m.now + m.slice_extra - m.ai_count_base_cycles) * ai_rate(m) / kCpuHz);
+}
+void ai_rebase(Machine& m) {
+    m.ai_scnt_base = ai_counter(m);
+    m.ai_count_base_cycles = m.now + m.slice_extra;
+}
+void ai_update_irq(Machine& m) { m.pi_set(Machine::PI_AI, (m.ai_ctrl & 0xC) == 0xC); }
+// AIINT fires when the counter reaches AIIT.
+void ai_schedule(Machine& m) {
+    for (size_t i = 0; i < m.events.size();)
+        if (m.events[i].kind == EV_AI_IT) m.events.erase(m.events.begin() + long(i)); else ++i;
+    if (!ai_playing(m)) return;
+    const u32 left = m.ai_it - m.ai_scnt_base;
+    if (!left) return;
+    const u64 rate = ai_rate(m);
+    m.schedule(EV_AI_IT, m.ai_count_base_cycles + (u64(left) * kCpuHz + rate - 1) / rate);
+}
 
 void dtk_advance(Machine& m) {
     if (m.dtk_stream && ai_playing(m)) {
@@ -810,37 +987,93 @@ void di_start(Machine& m) {
     m.schedule(EV_DI_DONE, m.now + delay);
 }
 
+Machine* g_machine = nullptr;
+
 // ------------------------------------------------------------------ GX
-void gx_flush(Machine& m) {
-    // Display-list FIFO held in RAM (CP): hand the renderer the bytes
-    // between the read and write pointers, in order, before any
-    // gather-pipe bytes that followed them in program order is not
-    // knowable after the fact; in practice SDK games either use the
-    // gather pipe or the RAM FIFO within a frame, and the token sync
-    // below is the ordering point the hardware gives us.
-    if (m.cp_active && m.cp_base && m.cp_end > m.cp_base) {
-        u32 r = m.cp_rptr, w = m.cp_wptr;
-        if (r != w) {
-            std::vector<u8> bytes;
-            while (r != w) {
-                uint8_t* p = m.ram_ptr(r, 1);
-                bytes.push_back(p ? *p : 0);
-                ++r;
-                if (r >= m.cp_end) r = m.cp_base;
-                if (bytes.size() > (4u << 20)) break; // never spin forever on a bad pointer
-            }
-            if (!bytes.empty()) m.eop.write_fifo(bytes.data(), bytes.size());
-            m.cp_rptr = w;
+// Direct GX (the core's nimbus_hand_gx.h): a hooked GXBegin opens a draw
+// in the core's gather-pipe buffer (3-byte header + vertex bytes). This is
+// the host-side nimbus_gx_lift callback: a complete draw leaves as ONE
+// NGX_DRAW record; bytes that outgrow the core's buffer are kept aside
+// until the draw completes. No FIFO byte stream is ever sent to the
+// renderer.
+struct LiftLog { int mode; u32 open, acc, n, pc; u8 head[4]; };
+LiftLog g_lift_log[16];
+unsigned g_lift_pos = 0;
+void host_gx_lift(int mode) {
+    Machine& m = *g_machine;
+    if (!m.gp_buf || !m.gp_n || !m.gx_draw_open) return;
+    const u32 open = *m.gx_draw_open;
+    if (!open) return;
+    const u32 n = *m.gp_n;
+    {
+        LiftLog& l = g_lift_log[g_lift_pos++ % 16];
+        l = {mode, open, u32(m.gp_acc.size()), n, m.cpu.pc, {}};
+        std::memcpy(l.head, m.gp_acc.empty() ? m.gp_buf : m.gp_acc.data(), 4);
+    }
+    if (u64(m.gp_acc.size()) + n >= open) {
+        const u32 used = open - u32(m.gp_acc.size());
+        std::vector<u8> draw;
+        draw.reserve(open);
+        draw.insert(draw.end(), m.gp_acc.begin(), m.gp_acc.end());
+        draw.insert(draw.end(), m.gp_buf, m.gp_buf + used);
+        if (open < 3) m.loud_stop("open GX draw smaller than its header", open);
+        const u32 op = draw[0];
+        const u32 count = (u32(draw[1]) << 8) | u32(draw[2]);
+        m.eop.gx_draw(op, count, draw.data() + 3, open - 3u);
+        m.gp_acc.clear();
+        std::memmove(m.gp_buf, m.gp_buf + used, n - used);
+        *m.gp_n = n - used;
+        *m.gx_draw_open = 0;
+        ++m.lift_draws;
+    } else if (mode == 1) {
+        // An incomplete draw at a command boundary: with no FIFO path it
+        // cannot go on. Loud stop (never a silent fallback).
+        for (unsigned i = 0; i < 16; ++i) {
+            const LiftLog& l = g_lift_log[(g_lift_pos + i) % 16];
+            if (l.open) std::fprintf(stderr, "[lift] mode=%d open=%u acc=%u n=%u pc=%08x head=%02x%02x%02x%02x\n", l.mode,
+                                     l.open, l.acc, l.n, l.pc, l.head[0], l.head[1], l.head[2], l.head[3]);
         }
+        m.loud_stop("incomplete Direct GX draw at a command boundary", open);
+    } else if (mode == 0) {
+        // The buffer filled mid-draw (or a flush landed mid-draw): keep the
+        // bytes aside; the draw stays open and completes into one record.
+        m.gp_acc.insert(m.gp_acc.end(), m.gp_buf, m.gp_buf + n);
+        *m.gp_n = 0;
+        ++m.lift_spills;
     }
-    if (!m.fifo.empty()) {
-        m.eop.write_fifo(m.fifo.data(), m.fifo.size());
-        m.fifo.clear();
+}
+
+void gx_flush(Machine& m) {
+    host_gx_lift(0);
+    m.eop.publish();
+}
+
+u32 vi_xfb_top(const Machine& m) {
+    // VI TFBL/TFBR (0xCC00201C): bit 28 selects a 32-byte-aligned physical
+    // address (low 24 bits << 5); otherwise the low 24 bits are the address.
+    const u32 v = (u32(m.mmio[0x201C / 2]) << 16) | m.mmio[0x201E / 2];
+    return (v & 0x10000000u) ? ((v & 0xFFFFFFu) << 5) : (v & 0xFFFFFFu);
+}
+
+u32 vi_reg32(const Machine& m, u32 off) {
+    return (u32(m.mmio[(0x2000 + off) / 2]) << 16) | m.mmio[(0x2000 + off) / 2 + 1];
+}
+void vi_set_reg32(Machine& m, u32 off, u32 v) {
+    m.mmio[(0x2000 + off) / 2] = u16(v >> 16);
+    m.mmio[(0x2000 + off) / 2 + 1] = u16(v);
+}
+void vi_update_irq(Machine& m) {
+    bool any = false;
+    for (int i = 0; i < 4; ++i) {
+        const u32 r = vi_reg32(m, 0x30 + 4 * i);
+        if ((r & 0x80000000u) && (r & 0x10000000u)) any = true;
     }
+    m.pi_set(Machine::PI_VI, any);
 }
 
 void vi_present(Machine& m) {
     gx_flush(m);
+    m.xfb_address = vi_xfb_top(m);
     if (m.xfb_address) m.eop.present(m.xfb_address);
     m.eop.frame_count(m.fields);
 }
@@ -945,6 +1178,28 @@ void si_poll(Machine& m) {
 }
 
 // ---------------------------------------------------------- MMIO core
+void pe_update_irq(Machine& m) {
+    m.pi_set(Machine::PI_GP_TOKEN, (m.pe_ctrl & 0x5) == 0x5);
+    m.pi_set(Machine::PI_GP_FINISH, (m.pe_ctrl & 0xA) == 0xA);
+}
+// Renderer progress -> PE state: draw-done sets the finish status, an
+// executed token sets the token register (and its status for BP 0x48).
+void pe_poll(Machine& m) {
+    const u32 done = m.eop.finish_done.load(std::memory_order_acquire);
+    bool changed = false;
+    if (done != m.pe_finish_seen) {
+        m.pe_finish_seen = done;
+        m.pe_ctrl |= 0x8;
+        changed = true;
+    }
+    for (const auto& t : m.eop.take_tokens()) {
+        m.pe_token = u16(t.value);
+        if (t.irq) m.pe_ctrl |= 0x4;
+        changed = true;
+    }
+    if (changed) pe_update_irq(m);
+}
+
 u16 mmio_read16(Machine& m, u32 addr); // fwd
 void mmio_write16(Machine& m, u32 addr, u16 v); // fwd
 
@@ -965,6 +1220,9 @@ u64 mmio_read(Machine& m, u32 addr, u8 size) {
 void mmio_write(Machine& m, u32 addr, u64 value, u8 size) {
     addr &= 0xFFFFu;
     m.trace_mmio_access(kMmioBase + addr, true, value, size);
+    if (flipper_block(addr) == 0x8000u) { // GP gather pipe: Direct GX must have typed every GX store
+        m.loud_stop("raw GX FIFO write reached the host (Direct GX missed it)", addr);
+    }
     if (size == 1) {
         const u16 cur = mmio_read16(m, addr & ~1u);
         mmio_write16(m, addr & ~1u, u16((cur & 0x00FF) | (u16(value & 0xFF) << 8)));
@@ -997,11 +1255,10 @@ u16 mmio_read16(Machine& m, u32 addr) {
     }
     case 0x1000: { // PE (GX pixel engine)
         const u32 o = off & 0x1F;
-        if (o == 0x0A) return u16(m.mmio[addr / 2] & 0x3);
-        if (o == 0x0E) {
+        if (o == 0x0A) return m.pe_ctrl;
+        if (o == 0x0E) { // last token the GPU executed: hand the renderer what is pending first
             gx_flush(m);
-            ++m.pe_token;
-            m.pi_set(Machine::PI_GP_TOKEN, false);
+            pe_poll(m);
             return m.pe_token;
         }
         return m.mmio[addr / 2];
@@ -1055,14 +1312,7 @@ u16 mmio_read16(Machine& m, u32 addr) {
         case 0x030: return u16(m.aid_start >> 16);
         case 0x032: return u16(m.aid_start);
         case 0x036: return m.aid_ctrl;
-        case 0x038: {
-            const u32 samples = u32((m.now - m.ai_count_base_cycles) * ai_rate(m) / kCpuHz);
-            return u16(samples >> 16);
-        }
-        case 0x03A: {
-            const u32 samples = u32((m.now - m.ai_count_base_cycles) * ai_rate(m) / kCpuHz);
-            return u16(samples);
-        }
+        case 0x03A: return m.aid_left; // AI-DMA blocks left
         default: return m.mmio[addr / 2];
         }
     }
@@ -1070,8 +1320,7 @@ u16 mmio_read16(Machine& m, u32 addr) {
         if (off >= 0x40) return m.mmio[addr / 2];
         const u32 idx = off >> 2;
         const u32 v = m.di_regs[idx];
-        if (idx == 0 && (off & 2)) return u16(v >> 16); // SR high half is the status actually read
-        return u16((off & 2) ? (v >> 16) : (v & 0xFFFF));
+        return u16((off & 2) ? (v & 0xFFFF) : (v >> 16)); // big-endian: +0 is the high half
     }
     case 0x6400: { // SI
         if (off == 0x30) return m.mmio[addr / 2];
@@ -1100,8 +1349,8 @@ u16 mmio_read16(Machine& m, u32 addr) {
     }
     case 0x6C00: { // AI control page
         const u32 i = (off & 0xF) >> 2;
-        if (i == 0) return u16((off & 2) ? (m.ai_ctrl & 0xFFFF) : (m.ai_ctrl >> 16));
-        return m.mmio[addr / 2];
+        const u32 v = i == 0 ? m.ai_ctrl : i == 1 ? m.ai_volume : i == 2 ? ai_counter(m) : m.ai_it;
+        return u16((off & 2) ? (v & 0xFFFF) : (v >> 16));
     }
     case 0x8000: // GP gather pipe is write-only; reads return the last stored word
         return m.mmio[addr / 2];
@@ -1134,21 +1383,31 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
     case 0x1000: { // PE
         const u32 o = off & 0x1F;
         if (o == 0x0A) {
-            if (v & 0x4) m.mmio[addr / 2] &= ~0x4u;
-            if (v & 0x8) m.mmio[addr / 2] &= ~0x8u;
+            u16 c = u16((m.pe_ctrl & 0xC) | (v & 0x3)); // enables written, statuses kept
+            c &= u16(~(v & 0xC));                         // statuses: write 1 to clear
+            m.pe_ctrl = c;
+            pe_update_irq(m);
         }
         break;
     }
     case 0x2000: // VI
         m.vi_started = true;
-        if (off == 0x30) m.xfb_address = (m.xfb_address & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x32) m.xfb_address = (m.xfb_address & 0xFFFF0000u) | v;
+        if (off >= 0x30 && off < 0x40) vi_update_irq(m);
         break;
     case 0x3000: // PI
+        if (std::getenv("BEY_TRACE_IRQ"))
+            std::fprintf(stderr, "[piwr] t=%.4f off=%02x v=%04x pc=%08x cause_before=%05x\n", double(m.now) / double(kCpuHz), off, v, m.cpu.pc, m.pi_cause);
         if (off == 0x00) m.pi_cause &= ~(u32(v) << 16); // write-1-to-acknowledge, high half
         if (off == 0x02) m.pi_cause &= ~u32(v);
         if (off == 0x04) m.pi_mask = (m.pi_mask & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x06) m.pi_mask = (m.pi_mask & 0xFFFF0000u) | v;
+        if (off == 0x06) {
+            if (std::getenv("BEY_TRACE_PIMASK") && (m.pi_mask ^ v) & 0x4) {
+                std::fprintf(stderr, "[pimask] %05x -> %04x pc=%08x lr=%08x t=%.4f osmask=%08x usermask=%08x\n", m.pi_mask, v,
+                             m.cpu.pc, m.cpu.lr, double(m.now) / double(kCpuHz), rd32be(m.ram + 0xC4), rd32be(m.ram + 0xC8));
+                m.dump_stack();
+            }
+            m.pi_mask = (m.pi_mask & 0xFFFF0000u) | v;
+        }
         if (off == 0x0C) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
         if (off == 0x0E) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
         if (off == 0x10) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
@@ -1163,6 +1422,7 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
         case 0x002:
             m.cpu_mailbox = (m.cpu_mailbox & 0xFFFF0000u) | v;
             dsp_mail_from_cpu(m, m.cpu_mailbox);
+            m.cpu_mailbox &= 0x7FFFFFFFu; // the DSP has read it: DSPCheckMailToDSP sees the box empty
             break;
         case 0x00A: {
             const u16 t = v;
@@ -1215,7 +1475,7 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
             m.aid_left = u16(v & 0x7FFF);
             if ((v & 0x8000) && !was) {
                 const u32 blocks = (v & 0x7FFF) ? (v & 0x7FFF) : 1;
-                const u64 period = u64(blocks) * 32 * kCpuHz / ai_rate(m);
+                const u64 period = u64(blocks) * 32 * kCpuHz / (4 * aid_rate(m)); // 32-byte blocks of 16-bit stereo
                 m.schedule(EV_AI_DMA, m.now + period);
             }
             break;
@@ -1226,16 +1486,18 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
     case 0x6000: { // DI halves
         if (off >= 0x40) break;
         const u32 idx = off >> 2;
-        if (off & 2) m.di_regs[idx] = (m.di_regs[idx] & 0xFFFF) | (u32(v) << 16);
-        else m.di_regs[idx] = (m.di_regs[idx] & 0xFFFF0000u) | v;
-        if (idx == 0 && !(off & 2)) {
-            // SR low-half write: masks in, interrupt bits write-1-clear.
+        // Big-endian halves: +0 is bits 31..16, +2 is bits 15..0.
+        if (idx == 0 && (off & 2)) {
+            // SR low half: masks in, interrupt bits write-1-clear.
             u32 sr = (m.di_regs[0] & ~0x2Au) | (v & 0x2Au);
             sr &= ~(u32(v) & 0x54u);
-            m.di_regs[0] = (m.di_regs[0] & 0xFFFF0000u) | sr;
+            m.di_regs[0] = sr;
             di_update_irq(m);
+            break;
         }
-        if (idx == 7 && !(off & 2) && (v & 1)) di_start(m); // TSTART in the low half
+        if (off & 2) m.di_regs[idx] = (m.di_regs[idx] & 0xFFFF0000u) | v;
+        else m.di_regs[idx] = (m.di_regs[idx] & 0xFFFF) | (u32(v) << 16);
+        if (idx == 7 && (off & 2) && (v & 1)) di_start(m); // TSTART in the low half
         break;
     }
     case 0x6400: // SI
@@ -1282,18 +1544,27 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
             if (!(off & 2)) {
                 m.ai_ctrl = (m.ai_ctrl & 0xFFFF) | (u32(v) << 16);
             } else {
-                m.ai_ctrl = (m.ai_ctrl & 0xFFFF0000u) | v;
-                if (v & 0x8) m.ai_ctrl &= ~0x8u; // AIINT clear
-                if (v & 0x20) { // SCRESET
-                    m.ai_count_base_cycles = m.now;
-                    m.ai_ctrl &= ~0x20u;
-                }
-                m.pi_set(Machine::PI_AI, (m.ai_ctrl & 0xC) == 0xC);
+                ai_rebase(m); // the count so far at the old PSTAT/AFR
+                const u32 old = m.ai_ctrl;
+                u32 c = (old & 0xFFFF0008u) | (v & ~0x28u);   // AIINT is status only
+                if (v & 0x8) c &= ~0x8u;                        // AIINT: write 1 to clear
+                if (v & 0x20) m.ai_scnt_base = 0;               // SCRESET
+                m.ai_ctrl = c;
+                if (std::getenv("BEY_TRACE_AI"))
+                    std::fprintf(stderr, "[ai] AICR %08x -> %08x (wrote %04x) scnt=%u t=%.6f\n", old, c, v, m.ai_scnt_base,
+                                 double(m.now) / double(kCpuHz));
+                if ((old ^ c) & 0x1) m.dtk_last_cycle = m.now;  // streaming starts/stops now
+                ai_schedule(m);
+                ai_update_irq(m);
             }
         } else if (i == 1) {
-            m.ai_volume = (m.ai_volume & 0xFFFF) | (u32(v) << 16);
-        } else if (i == 2) {
-            m.ai_volume = (m.ai_volume & 0xFFFF0000u) | v;
+            if (off & 2) m.ai_volume = (m.ai_volume & 0xFFFF0000u) | v;
+            else m.ai_volume = (m.ai_volume & 0xFFFF) | (u32(v) << 16);
+        } else if (i == 3) {
+            if (off & 2) m.ai_it = (m.ai_it & 0xFFFF0000u) | v;
+            else m.ai_it = (m.ai_it & 0xFFFF) | (u32(v) << 16);
+            ai_rebase(m);
+            ai_schedule(m);
         }
         break;
     }
@@ -1310,14 +1581,16 @@ void mmio_write32(Machine& m, u32 addr, u32 v) {
     m.trace_mmio_access(kMmioBase + addr, true, v, 4);
     if ((page == 0x6000 && off < 0x40)) {
         const u32 idx = off >> 2;
-        m.di_regs[idx] = v;
         m.mmio[addr / 2] = u16(v >> 16);
         m.mmio[addr / 2 + 1] = u16(v);
         if (idx == 0) {
+            // SR: masks in, interrupt bits write-1-clear (computed from the old value).
             u32 sr = (m.di_regs[0] & ~0x2Au) | (v & 0x2Au);
             sr &= ~(v & 0x54u);
             m.di_regs[0] = sr;
             di_update_irq(m);
+        } else {
+            m.di_regs[idx] = v;
         }
         if (idx == 7 && (v & 1)) di_start(m);
         return;
@@ -1426,23 +1699,30 @@ void mmio_write32(Machine& m, u32 addr, u32 v) {
         }
         return;
     }
-    if (page == 0x8000) { // GP gather pipe: append the four guest bytes
-        const uint8_t bytes[4] = {u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)};
-        m.fifo.insert(m.fifo.end(), bytes, bytes + 4);
-        return;
+    if (page == 0x8000) { // GP gather pipe: Direct GX must have typed every GX store
+        m.loud_stop("raw GX FIFO write reached the host (Direct GX missed it)", addr);
     }
     mmio_write16(m, addr, u16(v >> 16));
     mmio_write16(m, addr + 2, u16(v));
 }
 
 // -------------------------------------------------------- CPU hooks
-Machine* g_machine = nullptr;
 
 u64 ext_read(NimbusCPU* cpu, u32 addr, u8 size) {
     (void)cpu;
     Machine& m = *g_machine;
-    if ((addr & 0xFF000000u) == 0xCC000000u)
+    if ((addr & 0xFF000000u) == 0xCC000000u) {
+        // The access stalls the CPU; polling loops see time pass at this grain.
+        m.slice_extra += kMmioAccessCycles;
+        m.cpu.timebase = m.tb_base + (m.now + m.slice_extra) / kTbRatio;
         return mmio_read(m, addr & 0xFFFFFFu, size);
+    }
+    if (addr >= kLcBase && addr + size <= kLcBase + kLcSize) {
+        const u8* p = m.lc.data() + (addr - kLcBase);
+        u64 v = 0;
+        for (u8 i = 0; i < size; ++i) v = (v << 8) | p[i];
+        return v;
+    }
     m.loud_stop("read from unmapped address", addr);
 }
 void ext_write(NimbusCPU* cpu, u32 addr, u64 value, u8 size) {
@@ -1453,6 +1733,8 @@ void ext_write(NimbusCPU* cpu, u32 addr, u64 value, u8 size) {
                      cpu->pc, cpu->lr, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->ctr);
     }
     if ((addr & 0xFF000000u) == 0xCC000000u) {
+        m.slice_extra += kMmioAccessCycles;
+        m.cpu.timebase = m.tb_base + (m.now + m.slice_extra) / kTbRatio;
         // 32-bit stores go through the device-aware path (DI/EXI/SI/GP);
         // everything else falls back to composed 16-bit halves there.
         if (size == 4) {
@@ -1460,6 +1742,11 @@ void ext_write(NimbusCPU* cpu, u32 addr, u64 value, u8 size) {
             return;
         }
         mmio_write(m, addr & 0xFFFFFFu, value, size);
+        return;
+    }
+    if (addr >= kLcBase && addr + size <= kLcBase + kLcSize) {
+        u8* p = m.lc.data() + (addr - kLcBase);
+        for (int i = int(size) - 1; i >= 0; --i, value >>= 8) p[i] = u8(value);
         return;
     }
     m.loud_stop("write to unmapped address", addr);
@@ -1472,7 +1759,7 @@ u32 spr_read_hook(NimbusCPU* cpu, u16 spr, u32 cia) {
     if (spr == 287) return 0x00083214u; // PVR (Gekko)
     if (spr == 22) { // DEC: cycles remaining
         if (!m.dec_armed) return 0;
-        return m.dec_deadline > m.now ? u32(m.dec_deadline - m.now) : 0;
+        return m.dec_deadline > m.now ? u32((m.dec_deadline - m.now) / kTbRatio) : u32(-s64((m.now - m.dec_deadline) / kTbRatio));
     }
     if (spr >= 1024) return 0;
     return m.spr_store[spr];
@@ -1482,15 +1769,31 @@ void spr_write_hook(NimbusCPU* cpu, u16 spr, u32 value, u32 cia) {
     Machine& m = *g_machine;
     m.trace_spr_access(spr, true, value, cia);
     if (spr == 22) { // DEC
+        m.dec_pending = false;
         if (value & 0x80000000u) {
             m.dec_armed = false;
         } else {
             m.dec_armed = true;
-            m.dec_deadline = m.now + value + 1;
+            m.dec_deadline = m.now + (u64(value) + 1) * kTbRatio;
         }
         return;
     }
     if (spr < 1024) m.spr_store[spr] = value;
+    if (spr == 923 && (value & 0x2)) {
+        // DMAL with DMA_T: locked-cache DMA. DMAU = RAM address | length
+        // bits 0..4 (upper); DMAL = cache address | DMA_LD 0x10 (RAM to
+        // cache) | length bits 2..3 (lower). Length in 32-byte lines, 0 = 128.
+        const u32 dmau = m.spr_store[922];
+        u32 lines = ((dmau & 0x1Fu) << 2) | ((value >> 2) & 3u);
+        if (!lines) lines = 128;
+        const u32 bytes = lines * 32;
+        const u32 lc_off = (value & ~31u) - kLcBase;
+        uint8_t* ram = m.ram_ptr(dmau & ~31u, bytes);
+        if (!ram || lc_off + bytes > kLcSize) m.loud_stop("locked-cache DMA outside RAM / the cache", value);
+        if (value & 0x10) std::memcpy(m.lc.data() + lc_off, ram, bytes);
+        else std::memcpy(ram, m.lc.data() + lc_off, bytes);
+        m.spr_store[923] = value & ~0x2u; // done at once: DMA_T reads back clear
+    }
     if (spr == 1017) {
         // L2CR: the cache-enable bit reads back set once written; the
         // SDK polls it after programming the cache. Keep the written
@@ -1526,34 +1829,45 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
     // Everything else belongs to a lifted function; returning false
     // lets the dispatcher run it.
     const u32 vec0 = address >= kRamBase ? address - kRamBase : address;
-    if (vec0 >= 0x1000) return false;
+    u32 stub_limit = 0x1000;
+    if (m.module && m.module->code_count && m.module->code)
+        stub_limit = (m.module->code[0].begin >= kRamBase) ? (m.module->code[0].begin - kRamBase) : 0x1000;
+    if (vec0 >= stub_limit) return false;
     u32 pc = vec0;
+    const bool trace = std::getenv("BEY_TRACE_VEC") != nullptr;
     for (int step = 0; step < 100000; ++step) {
         const uint8_t* pp = m.ram_ptr(pc + kRamBase, 4);
         if (!pp) m.loud_stop("vector stub fetch outside RAM", pc);
         const u32 w = rd32be(pp);
         const u32 opcode = w >> 26;
+        const u32 f_rD = (w >> 21) & 31; // bits 6-10: RT/RS/rD/first GPR
+        const u32 f_rA = (w >> 16) & 31; // bits 11-15: RA/second GPR
+        const u32 f_rB = (w >> 11) & 31; // bits 16-20: RB/third GPR
+        const u32 f_xo = (w >> 1) & 0x3FF;
+        auto set_cr0 = [&](s64 v) {
+            u32 bits = v < 0 ? 8u : v > 0 ? 4u : 2u;
+            bits |= (cpu->xer >> 31) & 1u;
+            cpu->cr = (cpu->cr & 0x0FFFFFFFu) | (bits << 28);
+        };
+        auto set_cr0_u32 = [&](u32 v) { set_cr0(s64(s32(v))); };
+        if (trace && pc >= 0x500 && pc < 0x5a0)
+            std::fprintf(stderr, "[vecstep] vec=%x word=%08x r3=%08x r4=%08x r5=%08x srr0=%08x srr1=%08x cr=%08x\n",
+                         pc, w, cpu->gpr[3], cpu->gpr[4], cpu->gpr[5], cpu->srr0, cpu->srr1, cpu->cr);
         auto guest_ptr = [&](u32 ea, size_t n) -> uint8_t* {
             const u32 a = ea >= kRamBase ? ea : ea + kRamBase;
             uint8_t* q = m.ram_ptr(a, n);
             if (!q) m.loud_stop("vector stub access outside RAM", ea);
             return q;
         };
-        auto branch = [&](bool take, u32 target) {
-            if (take) { cpu->pc = target; return true; }
-            cpu->pc = pc + kRamBase + 4;
-            return false;
-        };
-        (void)branch;
+        auto addr_base = [&](u32 ra) -> u32 { return ra ? cpu->gpr[ra] : 0; };
         bool handled = true;
         u32 next_pc = pc + 4;
         switch (opcode) {
-        case 18: { // b / ba (LK bit: link)
+        case 18: { // b / ba (LK: link)
             s32 delta = s32(w & 0x03FFFFFCu);
             if (delta & 0x02000000) delta -= 0x04000000;
             const bool absolute = (w >> 1) & 1;
-            const bool link = w & 1;
-            if (link) cpu->lr = pc + kRamBase + 4;
+            if (w & 1) cpu->lr = pc + kRamBase + 4;
             next_pc = absolute ? u32(delta) : (pc + kRamBase + u32(delta)) - kRamBase;
             break;
         }
@@ -1562,135 +1876,118 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
             const bool cr_bit = (cpu->cr >> (31 - bi)) & 1;
             bool take = false;
             if (bo == 20) take = true;
-            else if (bo == 12) take = cr_bit;
-            else if (bo == 4) take = !cr_bit;
-            else if (bo == 16) { cpu->ctr--; take = cpu->ctr != 0; }
-            else if (bo == 0) { cpu->ctr--; take = cpu->ctr == 0; }
-            else if (bo == 18) { cpu->ctr--; take = !cr_bit && cpu->ctr != 0; }
-            else if (bo == 28) { cpu->ctr--; take = cr_bit && cpu->ctr != 0; }
-            else m.loud_stop("unsupported bc form in vector stub", w);
+            else if (bo == 12) take = cr_bit;        // bt
+            else if (bo == 4) take = !cr_bit;        // bf
+            else if (bo == 16) { cpu->ctr--; take = cpu->ctr != 0; }          // bdnz
+            else if (bo == 18) { cpu->ctr--; take = cpu->ctr == 0; }          // bdz
+            else if (bo == 0) { cpu->ctr--; take = !cr_bit && cpu->ctr != 0; } // bdnzt
+            else if (bo == 2) { cpu->ctr--; take = cr_bit && cpu->ctr != 0; }
+            else if (bo == 8) { cpu->ctr--; take = !cr_bit && cpu->ctr == 0; }
+            else if (bo == 10) { cpu->ctr--; take = cr_bit && cpu->ctr == 0; }
+            else { handled = false; }
             s32 delta = s32(w & 0x0000FFFCu);
             if (delta & 0x00008000) delta -= 0x00010000;
-            const bool absolute = (w >> 1) & 1;
             if (w & 1) cpu->lr = pc + kRamBase + 4;
-            if (take) next_pc = absolute ? u32(delta) : (pc + kRamBase + u32(delta)) - kRamBase;
+            if (handled && take) {
+                const bool absolute = (w >> 1) & 1;
+                next_pc = absolute ? u32(delta) : (pc + kRamBase + u32(delta)) - kRamBase;
+            }
             break;
         }
-        case 19: { // bcctr / bclr / cror-class
-            const u32 xo = (w >> 1) & 0x3FF;
-            if (xo == 528) { // bctr
-                next_pc = (cpu->ctr & ~3u) - kRamBase;
-            } else if (xo == 16) { // bclr: return via LR when the CR condition holds
-                const u32 bo = (w >> 21) & 31, bi = (w >> 16) & 31;
-                const bool cr_bit = (cpu->cr >> (31 - bi)) & 1;
-                bool take = false;
-                if (bo == 20) take = true;
-                else if (bo == 12) take = cr_bit;
-                else if (bo == 4) take = !cr_bit;
-                else m.loud_stop("unsupported bclr form in vector stub", w);
-                next_pc = take ? (cpu->lr & ~3u) - kRamBase : pc + 4;
-            } else if (xo == 50) { // (not reached: rfi is xo 50 with LK variant below)
-                handled = false;
-            } else {
-                handled = false;
-            }
+        case 19: { // bclr / bcctr / CR logical ops / mcrf / rfi (special)
+            const u32 bo = (w >> 21) & 31, bi = (w >> 16) & 31;
+            const bool cr_bit = (cpu->cr >> (31 - bi)) & 1;
             if (w == 0x4C000064u) { // rfi
                 m.ppc_rfi(cpu, pc);
                 cpu->downcount -= 1;
+                if (trace) std::fprintf(stderr, "[vec] rfi at vec=%x -> pc=%08x srr0=%08x\n", pc, cpu->pc, cpu->srr0);
                 return true;
+            }
+            bool take = false;
+            if (f_xo == 16) { // bclr
+                if (bo == 20) take = true;
+                else if (bo == 12) take = cr_bit;
+                else if (bo == 4) take = !cr_bit;
+                else if (bo == 16) { cpu->ctr--; take = cpu->ctr != 0; }
+                else if (bo == 0) { cpu->ctr--; take = cpu->ctr == 0; }
+                else handled = false;
+                if (handled) {
+                    if (w & 1) cpu->lr = pc + kRamBase + 4;
+                    if (take) next_pc = (cpu->lr & ~3u) - kRamBase;
+                }
+            } else if (f_xo == 528) { // bcctr
+                if (bo == 20) take = true;
+                else if (bo == 12) take = cr_bit;
+                else if (bo == 4) take = !cr_bit;
+                else handled = false;
+                if (handled && take) next_pc = (cpu->ctr & ~3u) - kRamBase;
+            } else if (f_xo == 0) { // mcrf: CR field BF <- CR field BFA
+                const u32 bf = (w >> 23) & 7u, bfa = (w >> 18) & 7u;
+                const u32 v = (cpu->cr >> (28 - 4 * bfa)) & 0xFu;
+                cpu->cr = (cpu->cr & ~(0xFu << (28 - 4 * bf))) | (v << (28 - 4 * bf));
+            } else if (f_xo >= 257 && f_xo <= 287 && (f_xo & 1) == 0) {
+                // crand/cror/crandc/... simplified CR ops: crbD, crbA, crbB
+                const u32 crbD = (w >> 21) & 31, crbA = (w >> 16) & 31, crbB = (w >> 11) & 31;
+                const u32 a = (cpu->cr >> (31 - crbA)) & 1u, b2 = (cpu->cr >> (31 - crbB)) & 1u;
+                const u32 kind = (f_xo - 257) / 2;
+                u32 r = 0;
+                switch (kind) {
+                case 0: r = a & b2; break;      // crand 257
+                case 1: r = ~a & b2; break;     // candc 257? actually crandc=129
+                case 2: r = a & ~b2; break;     // crandc
+                case 3: r = ~a & ~b2; break;    // cand
+                case 4: r = a | b2; break;      // cror
+                case 5: r = ~a | b2; break;
+                case 6: r = a | ~b2; break;
+                case 7: r = ~a | ~b2; break;
+                case 8: r = a ^ b2; break;      // crxor
+                case 9: r = ~(a ^ b2); break;   // creqv
+                case 10: r = ~(a & b2); break;  // crnand
+                case 11: r = ~(a | b2); break;  // crnor
+                case 12: r = ~(a & b2); break;
+                case 13: r = a | b2; break;
+                case 14: r = ~(a ^ b2); break;
+                default: handled = false; break;
+                }
+                if (handled) {
+                    if (r) cpu->cr |= 1u << (31 - crbD);
+                    else cpu->cr &= ~(1u << (31 - crbD));
+                }
+            } else {
+                handled = false;
             }
             break;
         }
         case 24: // ori
-            cpu->gpr[(w >> 16) & 31] = cpu->gpr[(w >> 21) & 31] | (w & 0xFFFFu);
+            cpu->gpr[f_rA] = cpu->gpr[f_rD] | (w & 0xFFFFu);
             break;
-        case 25: // andi.
-            cpu->gpr[(w >> 16) & 31] = cpu->gpr[(w >> 21) & 31] & (w & 0xFFFFu);
+        case 25: // oris
+            cpu->gpr[f_rA] = cpu->gpr[f_rD] | ((w & 0xFFFFu) << 16);
             break;
-        case 14: // addi
-            cpu->gpr[(w >> 16) & 31] = cpu->gpr[(w >> 21) & 31] + u32(s32(w & 0xFFFF));
+        case 26: // xori
+            cpu->gpr[f_rA] = cpu->gpr[f_rD] ^ (w & 0xFFFFu);
             break;
-        case 15: // addis (lis when RA=0)
-            cpu->gpr[(w >> 16) & 31] = cpu->gpr[(w >> 21) & 31] + (u32(s32(w & 0xFFFF)) << 16);
+        case 27: // xoris
+            cpu->gpr[f_rA] = cpu->gpr[f_rD] ^ ((w & 0xFFFFu) << 16);
             break;
-        case 32: { // lwz
-            const u32 ea = (w >> 21) & 31 ? cpu->gpr[(w >> 21) & 31] : 0;
-            cpu->gpr[(w >> 16) & 31] = rd32be(guest_ptr(ea + u32(s32(w & 0xFFFF)), 4));
+        case 28: // andi. (sets CR0)
+            cpu->gpr[f_rA] = cpu->gpr[f_rD] & (w & 0xFFFFu);
+            set_cr0_u32(cpu->gpr[f_rA]);
             break;
-        }
-        case 36: { // stw
-            const u32 ea = (w >> 21) & 31 ? cpu->gpr[(w >> 21) & 31] : 0;
-            wr32be(guest_ptr(ea + u32(s32(w & 0xFFFF)), 4), cpu->gpr[(w >> 16) & 31]);
+        case 29: // andis. (sets CR0)
+            cpu->gpr[f_rA] = cpu->gpr[f_rD] & ((w & 0xFFFFu) << 16);
+            set_cr0_u32(cpu->gpr[f_rA]);
             break;
-        }
-        case 40: { // lhz
-            const u32 ea = (w >> 21) & 31 ? cpu->gpr[(w >> 21) & 31] : 0;
-            cpu->gpr[(w >> 16) & 31] = rd16be(guest_ptr(ea + u32(s32(w & 0xFFFF)), 2));
+        case 14: // addi (RA=0 means base 0)
+            cpu->gpr[f_rD] = addr_base(f_rA) + u32(s32(w & 0xFFFF));
             break;
-        }
-        case 44: { // sth
-            const u32 ea = (w >> 21) & 31 ? cpu->gpr[(w >> 21) & 31] : 0;
-            wr16be(guest_ptr(ea + u32(s32(w & 0xFFFF)), 2), u16(cpu->gpr[(w >> 16) & 31]));
+        case 15: // addis (RA=0 means base 0)
+            cpu->gpr[f_rD] = addr_base(f_rA) + (u32(s32(w & 0xFFFF)) << 16);
             break;
-        }
-        case 34: { // lbz
-            const u32 ea = (w >> 21) & 31 ? cpu->gpr[(w >> 21) & 31] : 0;
-            cpu->gpr[(w >> 16) & 31] = *guest_ptr(ea + u32(s32(w & 0xFFFF)), 1);
-            break;
-        }
-        case 38: { // stb
-            const u32 ea = (w >> 21) & 31 ? cpu->gpr[(w >> 21) & 31] : 0;
-            *guest_ptr(ea + u32(s32(w & 0xFFFF)), 1) = u8(cpu->gpr[(w >> 16) & 31]);
-            break;
-        }
-        case 31: { // X-form: spr moves, mfmsr/mtmsr, sync/isync, dcbf-class no-ops
-            const u32 xo = (w >> 1) & 0x3FF;
-            const u32 rs = (w >> 21) & 31, rd = (w >> 16) & 31;
-            const u16 spr = u16(((w >> 16) & 31) | (((w >> 11) & 31) << 5));
-            if (xo == 339) cpu->gpr[rd] = m.ppc_mfspr(cpu, spr, pc + kRamBase); // mfspr
-            else if (xo == 467) m.ppc_mtspr(cpu, spr, cpu->gpr[rs], pc + kRamBase); // mtspr
-            else if (xo == 83) cpu->gpr[rd] = cpu->msr; // mfmsr
-            else if (xo == 146) cpu->msr = cpu->gpr[rs]; // mtmsr
-            else if (xo == 598 || xo == 150) { /* sync / isync */ }
-            else if (xo == 19) cpu->gpr[rd] = cpu->cr; // mfcr
-            else if (xo == 444) { // mcrfs: CR field BF -> GPR high nibble
-                const u32 bf = (w >> 18) & 7u;
-                cpu->gpr[rd] = ((cpu->cr >> (28 - 4 * bf)) & 0xFu) << 28;
-            }
-            else if (xo == 448) { // mtcrfs: GPR high nibble -> CR field BF
-                const u32 bf = (w >> 18) & 7u;
-                const u32 mask = 0xFu << (28 - 4 * bf);
-                cpu->cr = (cpu->cr & ~mask) | (cpu->gpr[rs] & mask);
-            }
-            else if (xo == 144) { // mtcrf: mask from crm field (bits 12..15 of the word's RA field)
-                const u32 crm = (w >> 12) & 0xFF0u;
-                (void)crm;
-                const u32 mask = ((w >> 12) & 1u) * 0xF0000000u | ((w >> 13) & 1u) * 0x0F000000u |
-                                 ((w >> 14) & 1u) * 0x00F00000u | ((w >> 15) & 1u) * 0x000F0000u |
-                                 ((w >> 16) & 1u) * 0x0000F000u | ((w >> 17) & 1u) * 0x00000F00u |
-                                 ((w >> 18) & 1u) * 0x000000F0u | ((w >> 19) & 1u) * 0x0000000Fu;
-                cpu->cr = (cpu->cr & ~mask) | (cpu->gpr[rs] & mask);
-            }
-            else if (xo == 23 || xo == 151 || xo == 279 || xo == 407 || xo == 87 || xo == 215 ||
-                     xo == 33 || xo == 275) {
-                // Indexed load/store: EA = rA + rB (rA=0 means 0), bswap for *brx forms.
-                const u32 ea = ((w >> 16) & 31 ? cpu->gpr[(w >> 16) & 31] : 0) + cpu->gpr[(w >> 11) & 31];
-                if (xo == 23) cpu->gpr[rd] = rd32be(guest_ptr(ea, 4)); // lwzx
-                else if (xo == 151) wr32be(guest_ptr(ea, 4), cpu->gpr[rs]); // stwx
-                else if (xo == 279) cpu->gpr[rd] = rd16be(guest_ptr(ea, 2)); // lhzx
-                else if (xo == 407) wr16be(guest_ptr(ea, 2), u16(cpu->gpr[rs])); // sthx
-                else if (xo == 87) cpu->gpr[rd] = *guest_ptr(ea, 1); // lbzx
-                else if (xo == 215) *guest_ptr(ea, 1) = u8(cpu->gpr[rs]); // stbx
-                else if (xo == 33) cpu->gpr[rd] = __builtin_bswap32(rd32be(guest_ptr(ea, 4))); // lwbrx
-                else wr32be(guest_ptr(ea, 4), __builtin_bswap32(cpu->gpr[rs])); // stwbrx
-            }
-            else handled = false;
-            break;
-        }
         case 20:
         case 21: { // rlwimi / rlwinm
-            const u32 rs = (w >> 21) & 31, ra = (w >> 16) & 31;
-            const u32 sh = (w >> 11) & 31, mb = (w >> 6) & 31, me = (w >> 1) & 31;
+            const u32 rs = f_rD, ra = f_rA, sh = f_rB;
+            const u32 mb = (w >> 6) & 31, me = (w >> 1) & 31;
             u32 mask = 0;
             for (u32 i = 0; i < 32; ++i) {
                 const bool in = mb <= me ? (i >= mb && i <= me) : (i >= mb || i <= me);
@@ -1701,23 +1998,135 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
                 cpu->gpr[ra] = (cpu->gpr[ra] & ~mask) | (temp & mask);
             else
                 cpu->gpr[ra] = temp & mask;
-            if (w & 1) {
-                const s32 v = s32(cpu->gpr[ra]);
-                u32 bits = v < 0 ? 8u : v > 0 ? 4u : 2u;
-                cpu->cr = (cpu->cr & 0x0FFFFFFFu) | (bits << 28);
+            if (w & 1) set_cr0_u32(cpu->gpr[ra]);
+            break;
+        }
+        case 47: { // stmw
+            const u32 first = f_rD;
+            u32 a = addr_base(f_rA) + u32(s32(w & 0xFFFF));
+            for (u32 r = first; r < 32; ++r, a += 4) wr32be(guest_ptr(a, 4), cpu->gpr[r]);
+            break;
+        }
+        case 46: { // lmw
+            const u32 first = f_rD;
+            u32 a = addr_base(f_rA) + u32(s32(w & 0xFFFF));
+            for (u32 r = first; r < 32; ++r, a += 4) cpu->gpr[r] = rd32be(guest_ptr(a, 4));
+            break;
+        }
+        case 32: case 33: case 34: case 35: case 36: case 37: case 38: case 39: case 40: case 41: case 42: case 43: case 44: case 45: {
+            // D-form loads/stores (with and without update; opcodes 33-45 odd/even mix)
+            const bool update = (opcode == 33 || opcode == 35 || opcode == 37 || opcode == 39 || opcode == 41 ||
+                                 opcode == 43 || opcode == 45);
+            const u32 ra = f_rA, rt = f_rD;
+            const u32 ea = addr_base(ra) + u32(s32(w & 0xFFFF));
+            switch (opcode) {
+            case 32: case 33: cpu->gpr[rt] = rd32be(guest_ptr(ea, 4)); break;   // lwz / lwzu
+            case 34: case 35: cpu->gpr[rt] = *guest_ptr(ea, 1); break;         // lbz / lbzu
+            case 36: case 37: wr32be(guest_ptr(ea, 4), cpu->gpr[rt]); break;   // stw / stwu
+            case 38: case 39: *guest_ptr(ea, 1) = u8(cpu->gpr[rt]); break;     // stb / stbu
+            case 40: case 41: cpu->gpr[rt] = rd16be(guest_ptr(ea, 2)); break;  // lhz / lhzu
+            case 42: case 43: cpu->gpr[rt] = u32(s32(s16(rd16be(guest_ptr(ea, 2))))); break; // lha/lhau
+            case 44: case 45: wr16be(guest_ptr(ea, 2), u16(cpu->gpr[rt])); break; // sth/sthu
+            default: handled = false; break;
+            }
+            if (handled && update) cpu->gpr[ra] = ea;
+            break;
+        }
+        case 31: { // X-form
+            const u32 xo = f_xo;
+            const u32 rs = f_rD, ra = f_rA, rb = f_rB;
+            const u16 spr = u16(f_rA | (f_rB << 5));
+            if (xo == 339) cpu->gpr[rs] = m.ppc_mfspr(cpu, spr, pc + kRamBase); // mfspr
+            else if (xo == 467) m.ppc_mtspr(cpu, spr, cpu->gpr[rs], pc + kRamBase); // mtspr
+            else if (xo == 83) cpu->gpr[rs] = cpu->msr; // mfmsr
+            else if (xo == 146) cpu->msr = cpu->gpr[rs]; // mtmsr
+            else if (xo == 19) cpu->gpr[rs] = cpu->cr; // mfcr
+            else if (xo == 144) { // mtcrf: move rS fields selected by CRM
+                const u32 crm = (w >> 12) & 0xFFu;
+                for (u32 i = 0; i < 8; ++i) {
+                    if (crm & (0x80u >> i)) {
+                        const u32 shift = 28 - 4 * i;
+                        cpu->cr = (cpu->cr & ~(0xFu << shift)) | (cpu->gpr[rs] & (0xFu << shift));
+                    }
+                }
+            }
+            else if (xo == 598 || xo == 150) { /* sync / isync */ }
+            else if (xo == 444) cpu->gpr[ra] = cpu->gpr[rs] | cpu->gpr[rb]; // or
+            else if (xo == 28) cpu->gpr[ra] = cpu->gpr[rs] & cpu->gpr[rb]; // and
+            else if (xo == 316) cpu->gpr[ra] = cpu->gpr[rs] ^ cpu->gpr[rb]; // xor
+            else if (xo == 124) cpu->gpr[ra] = ~(cpu->gpr[rs] & cpu->gpr[rb]); // nand
+            else if (xo == 476) cpu->gpr[ra] = ~(cpu->gpr[rs] | cpu->gpr[rb]); // nor
+            else if (xo == 284) cpu->gpr[ra] = ~(cpu->gpr[rs] ^ cpu->gpr[rb]); // eqv
+            else if (xo == 412) cpu->gpr[ra] = cpu->gpr[rs] | ~cpu->gpr[rb]; // orc
+            else if (xo == 60) cpu->gpr[ra] = cpu->gpr[rs] & ~cpu->gpr[rb]; // andc
+            else if (xo == 24) { // slw
+                const u32 sh = cpu->gpr[rb] & 63;
+                cpu->gpr[ra] = sh > 31 ? 0 : cpu->gpr[rs] << sh;
+            } else if (xo == 536) { // srw
+                const u32 sh = cpu->gpr[rb] & 63;
+                cpu->gpr[ra] = sh > 31 ? 0 : cpu->gpr[rs] >> sh;
+            } else if (xo == 792) { // sraw
+                const u32 sh = cpu->gpr[rb] & 63;
+                cpu->gpr[ra] = u32(s32(cpu->gpr[rs]) >> (sh > 31 ? 31 : sh));
+            } else if (xo == 824) { // srawi
+                const u32 sh = rb;
+                cpu->gpr[ra] = u32(s32(cpu->gpr[rs]) >> sh);
+                cpu->xer = (cpu->xer & ~0x20000000u) | ((sh && (s32(cpu->gpr[rs]) < 0) && ((cpu->gpr[ra] << sh) != cpu->gpr[rs])) ? 0x20000000u : 0);
+            } else if (xo == 23 || xo == 151 || xo == 279 || xo == 407 || xo == 87 || xo == 215 ||
+                       xo == 343 || xo == 535 || xo == 534 || xo == 662 || xo == 790 || xo == 918) {
+                const u32 ea = addr_base(ra) + cpu->gpr[rb];
+                if (xo == 23) cpu->gpr[rs] = rd32be(guest_ptr(ea, 4)); // lwzx
+                else if (xo == 151) wr32be(guest_ptr(ea, 4), cpu->gpr[rs]); // stwx
+                else if (xo == 279) cpu->gpr[rs] = rd16be(guest_ptr(ea, 2)); // lhzx
+                else if (xo == 407) wr16be(guest_ptr(ea, 2), u16(cpu->gpr[rs])); // sthx
+                else if (xo == 87) cpu->gpr[rs] = *guest_ptr(ea, 1); // lbzx
+                else if (xo == 215) *guest_ptr(ea, 1) = u8(cpu->gpr[rs]); // stbx
+                else if (xo == 343) cpu->gpr[rs] = u32(s32(s16(rd16be(guest_ptr(ea, 2))))); // lhax
+                else if (xo == 534) cpu->gpr[rs] = __builtin_bswap32(rd32be(guest_ptr(ea, 4))); // lwbrx
+                else if (xo == 662) wr32be(guest_ptr(ea, 4), __builtin_bswap32(cpu->gpr[rs])); // stwbrx
+                else if (xo == 790) cpu->gpr[rs] = u32(__builtin_bswap16(rd16be(guest_ptr(ea, 2)))); // lhbrx
+                else if (xo == 918) wr16be(guest_ptr(ea, 2), __builtin_bswap16(u16(cpu->gpr[rs]))); // sthbrx
+                else handled = false;
+            } else if (xo == 86 || xo == 54 || xo == 470 || xo == 982) { /* dcbf/dcbst/dcbi/icbi */ }
+            else {
+                handled = false;
+            }
+            if (handled && (w & 1) && (xo >= 24 && xo <= 444 && xo != 339 && xo != 467)) {
+                // Rc on logical ops sets CR0
+                if (xo == 444 || xo == 28 || xo == 316 || xo == 124 || xo == 476 || xo == 284 || xo == 412 || xo == 60 || xo == 24 || xo == 536)
+                    set_cr0_u32(cpu->gpr[ra]);
             }
             break;
         }
-        case 11: { // cmpwi
-            const s32 a = s32(cpu->gpr[(w >> 16) & 31]), b = s32(w & 0xFFFF);
-            u32 bits = a < b ? 8u : a > b ? 4u : 2u;
-            cpu->cr = (cpu->cr & 0x0FFFFFFFu) | (bits << 28);
+        case 10: { // cmplwi
+            const u32 a = cpu->gpr[f_rA], b2 = w & 0xFFFFu;
+            const u32 bf = (w >> 23) & 7u;
+            u32 bits = a < b2 ? 8u : a > b2 ? 4u : 2u;
+            bits |= (cpu->xer >> 31) & 1u;
+            cpu->cr = (cpu->cr & ~(0xFu << (28 - 4 * bf))) | (bits << (28 - 4 * bf));
             break;
         }
-        case 10: { // cmplwi
-            const u32 a = cpu->gpr[(w >> 16) & 31], b = w & 0xFFFF;
-            u32 bits = a < b ? 8u : a > b ? 4u : 2u;
-            cpu->cr = (cpu->cr & 0x0FFFFFFFu) | (bits << 28);
+        case 11: { // cmpwi
+            const s32 a = s32(cpu->gpr[f_rA]), b2 = s32(w & 0xFFFF);
+            const u32 bf = (w >> 23) & 7u;
+            u32 bits = a < b2 ? 8u : a > b2 ? 4u : 2u;
+            bits |= (cpu->xer >> 31) & 1u;
+            cpu->cr = (cpu->cr & ~(0xFu << (28 - 4 * bf))) | (bits << (28 - 4 * bf));
+            break;
+        }
+        case 12: { // addic
+            const u32 a = addr_base(f_rA), b2 = u32(s32(w & 0xFFFF));
+            const u32 res = a + b2;
+            cpu->gpr[f_rD] = res;
+            cpu->xer = (cpu->xer & ~0x20000000u) | ((res < a) ? 0x20000000u : 0);
+            break;
+        }
+        case 13: { // addic.
+            const u32 a = addr_base(f_rA), b2 = u32(s32(w & 0xFFFF));
+            const u32 res = a + b2;
+            cpu->gpr[f_rD] = res;
+            cpu->xer = (cpu->xer & ~0x20000000u) | ((res < a) ? 0x20000000u : 0);
+            set_cr0_u32(res);
             break;
         }
         default:
@@ -1730,9 +2139,12 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
             m.loud_stop(buf, pc);
         }
         cpu->downcount -= 1;
-        if (next_pc >= 0x1000) {
+        if (next_pc >= stub_limit) {
             // Back in real addresses: the lifted dispatcher runs from here.
             cpu->pc = next_pc + kRamBase;
+            if (std::getenv("BEY_TRACE_VEC"))
+                std::fprintf(stderr, "[vec] exit to lifted pc=%08x lr=%08x srr0=%08x srr1=%08x steps=%d\n", cpu->pc,
+                             cpu->lr, cpu->srr0, cpu->srr1, step);
             return true;
         }
         pc = next_pc;
@@ -1740,7 +2152,6 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
     m.loud_stop("vector stub did not return", pc);
     return false;
 }
-
 
 // ------------------------------------------------------- PPCSync HLE
 // The lifted core calls sagas_sc_hle(ctx, sc_pc) for every `sc` before
@@ -1802,39 +2213,67 @@ void fire_events(Machine& m) {
         if (best < 0 && !dec_due) return;
         if (dec_due && (best < 0 || m.dec_deadline <= best_at)) {
             m.dec_armed = false;
-            if (m.cpu.msr & kMsrEE) {
-                m.cpu.exception = 0;
-                m.cpu.program_exception = 0;
-                m.take_exception(&m.cpu, 0, 0x900, m.cpu.pc, 0);
-            }
+            m.dec_pending = true; // delivered at the next dispatch boundary with EE on
             continue;
         }
         Event e = m.events[best];
         m.events.erase(m.events.begin() + best);
         switch (e.kind) {
         case EV_VI: {
-            ++m.fields;
-            if (m.opt.status_every && m.fields % m.opt.status_every == 0) {
-                const uint8_t* polled = m.ram_ptr(m.cpu.gpr[31], 2);
-                std::fprintf(stderr,
-                             "[status] field=%llu pc=%08x lr=%08x pi_cause=%05x pi_mask=%05x msr=%08x xfb=%08x fifo=%zu events=%zu r31=%08x polled=%04x dspcr=%04x dspmailq=%zu\n",
-                             (unsigned long long)m.fields, m.cpu.pc, m.cpu.lr, m.pi_cause, m.pi_mask, m.cpu.msr,
-                             m.xfb_address, m.fifo.size(), m.events.size(), m.cpu.gpr[31],
-                             polled ? rd16be(polled) : 0xFFFF, m.dspcr, m.dsp_mail.size());
+            m.vi_half_line = (m.vi_half_line + 1) % kViHalfLinesPerFrame;
+            m.schedule(EV_VI, e.at + kViHalfLineCycles);
+            if (m.vi_half_line == 0 || m.vi_half_line == kViHalfLinesPerFrame / 2) {
+                ++m.fields;
+                if (m.opt.status_every && m.fields % m.opt.status_every == 0) {
+                    const uint8_t* polled = m.ram_ptr(m.cpu.gpr[31], 2);
+                    if (std::getenv("BEY_TRACE_FONT")) {
+                        const u32 r13 = m.cpu.gpr[13];
+                        const uint8_t* p1 = m.ram_ptr(r13 - 32504, 2);
+                        const uint8_t* p2 = m.ram_ptr(r13 - 31512, 4);
+                        const uint8_t* p3 = m.ram_ptr(r13 - 31504, 4);
+                        const uint8_t* p4 = m.ram_ptr(r13 - 31500, 4);
+                        const uint8_t* p5 = m.ram_ptr(r13 - 31508, 4);
+                        std::fprintf(stderr, "[fontstate] r13=%08x enc=%04x base=%08x wt=%08x sheets=%u img=%08x\n", r13,
+                                     p1 ? rd16be(p1) : 0xFFFF, p2 ? rd32be(p2) : 0, p3 ? rd32be(p3) : 0,
+                                     p4 ? rd32be(p4) : 0, p5 ? rd32be(p5) : 0);
+                        const uint32_t fontbase = p2 ? rd32be(p2) : 0;
+                        if (fontbase >= 0x80000000u && fontbase < 0x81800000u) {
+                            const uint8_t* f = m.ram_ptr(fontbase, 0x30);
+                            if (f) std::fprintf(stderr, "[fontstate] hdr: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                                rd32be(f), rd32be(f+4), rd32be(f+8), rd32be(f+12), rd32be(f+16), rd32be(f+20), rd32be(f+24), rd32be(f+28));
+                        }
+                    }
+                    std::fprintf(stderr,
+                                 "[status] field=%llu pc=%08x lr=%08x pi_cause=%05x pi_mask=%05x msr=%08x xfb=%08x gpbuf=%u draws=%llu events=%zu r31=%08x polled=%04x dspcr=%04x dspmailq=%zu\n",
+                                 (unsigned long long)m.fields, m.cpu.pc, m.cpu.lr, m.pi_cause, m.pi_mask, m.cpu.msr,
+                                 vi_xfb_top(m), m.gp_n ? *m.gp_n : 0, (unsigned long long)m.lift_draws, m.events.size(),
+                                 m.cpu.gpr[31], polled ? rd16be(polled) : 0xFFFF, m.dspcr, m.dsp_mail.size());
+                }
+                dtk_advance(m);
+                if (m.si_poll_reg && m.now >= m.si_poll_next_at) {
+                    si_poll(m);
+                    const u32 x = (m.si_poll_reg >> 16) & 0x3FFu;
+                    const u64 interval = u64(x ? x : 1) * (kVIFieldCycles / 2);
+                    m.si_poll_next_at = m.now + interval;
+                }
+                vi_present(m);
+                if (m.opt.frames && m.fields >= m.opt.frames) {
+                    m.quit = true;
+                    m.stop_reason = "frame limit reached";
+                    break;
+                }
             }
-            dtk_advance(m);
-            if (m.si_poll_reg && m.now >= m.si_poll_next_at) {
-                si_poll(m);
-                const u32 x = (m.si_poll_reg >> 16) & 0x3FFu;
-                const u64 interval = u64(x ? x : 1) * (kVIFieldCycles / 2);
-                m.si_poll_next_at = m.now + interval;
-            }
-            m.pi_set(Machine::PI_VI, true);
-            vi_present(m);
-            m.schedule(EV_VI, m.now + kVIFieldCycles);
-            if (m.opt.frames && m.fields >= m.opt.frames) {
-                m.quit = true;
-                m.stop_reason = "frame limit reached";
+            if (m.vi_half_line & 1) break;
+            {
+                // Beam compare: each status register raises its top bit when
+                // its programmed vertical line (bits 16..25) is reached.
+                const u32 vct = 1 + m.vi_half_line / 2;
+                for (int i = 0; i < 4; ++i) {
+                    const u32 off = 0x30 + 4 * i;
+                    const u32 r = vi_reg32(m, off);
+                    if (((r >> 16) & 0x3FFu) == vct) vi_set_reg32(m, off, r | 0x80000000u);
+                }
+                vi_update_irq(m);
             }
             break;
         }
@@ -1854,14 +2293,21 @@ void fire_events(Machine& m) {
             dsp_push(m, e.arg, true);
             break;
         case EV_AI_DMA: {
-            m.ai_ctrl |= 0x8;
-            m.pi_set(Machine::PI_AI, (m.ai_ctrl & 0xC) == 0xC);
-            if (ai_playing(m)) {
-                const u32 blocks = m.aid_left ? m.aid_left : 1;
-                m.schedule(EV_AI_DMA, m.now + u64(blocks) * 32 * kCpuHz / ai_rate(m));
+            // One AI-DMA buffer played: AIDINT in DSPCR; the DMA restarts
+            // from the start address while it stays enabled.
+            dsp_raise(m, 0x8);
+            if (m.aid_ctrl & 0x8000) {
+                const u32 blocks = (m.aid_ctrl & 0x7FFF) ? (m.aid_ctrl & 0x7FFF) : 1;
+                m.aid_left = u16(blocks);
+                m.schedule(EV_AI_DMA, m.now + u64(blocks) * 32 * kCpuHz / (4 * aid_rate(m)));
             }
             break;
         }
+        case EV_AI_IT:
+            ai_rebase(m);
+            m.ai_ctrl |= 0x8; // AIINT
+            ai_update_irq(m);
+            break;
         case EV_ARAM_DONE:
             m.dspcr &= ~0x200u;
             dsp_raise(m, 0x20);
@@ -1924,6 +2370,7 @@ bool card_load(Machine& m, const std::string& path) {
 int main(int argc, char** argv) {
     Options opt = parse_options(argc, argv);
     Machine m;
+    make_ipl_font_block(m.ipl_font);
     m.opt = opt;
     m.di_trace_left = opt.trace_di;
     m.si_trace_left = opt.trace_si;
@@ -1974,15 +2421,13 @@ int main(int argc, char** argv) {
     m.ram = m.cpu.ram;
     std::memset(m.ram, 0, kRamSize);
 
-    // Gather-pipe stores go through the MMIO hook byte-exactly: the
-    // shared gp buffer fast path is disabled so every GX byte is
-    // accounted for by this host and forwarded to EoP in order.
-    if (int* gp_direct = reinterpret_cast<int*>(dlsym(m.core_lib, "sagas_gp_direct")))
-        *gp_direct = 0;
-    else
-        std::fprintf(stderr, "beyblade-gc: note: core has no sagas_gp_direct symbol (MMIO path used)\n");
+    // Direct GX: the core's fast bodies (sagas_fp_fast) emit typed records;
+    // FP status-result bookkeeping uses the fast path (play mode).
+    if (int* fp_fast = reinterpret_cast<int*>(dlsym(m.core_lib, "sagas_fp_fast"))) *fp_fast = 1;
+    if (auto set_fp = reinterpret_cast<void (*)(int)>(dlsym(m.core_lib, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
 
     if (!m.disc.load_dol_into(m.ram, error)) die(error.c_str());
+    if (!m.disc.write_boot_info(m.ram, kRamSize, u32(m.aram.size()), error)) die(error.c_str());
 
     // SRAM defaults (language, sound mode, ...): the IPL exposes these
     // over EXI; seed them from the hashi defaults. Layout in our sram[]
@@ -2010,7 +2455,11 @@ int main(int argc, char** argv) {
     m.cpu.external_write = ext_write;
     m.cpu.external_read32 = [](NimbusCPU*, u32, u8) { return 0u; };
     m.cpu.external_write32 = [](NimbusCPU*, u32, u32, u8) {};
-    m.cpu.external_pointer = [](NimbusCPU*, u32, u32) -> void* { return nullptr; };
+    m.cpu.external_pointer = [](NimbusCPU*, u32 addr, u32 size) -> void* {
+        Machine& mm = *g_machine;
+        if (addr >= kLcBase && u64(addr) + size <= u64(kLcBase) + kLcSize) return mm.lc.data() + (addr - kLcBase);
+        return nullptr;
+    };
     m.cpu.instruction_fallback = instruction_fallback;
     m.cpu.host_call = host_call_hook;
     m.cpu.spr_read = spr_read_hook;
@@ -2020,7 +2469,8 @@ int main(int argc, char** argv) {
     // Boot registers the IPL leaves for the DOL entry (disc number in r3
     // is the convention the SDK _start expects; 0 = first disc).
     m.cpu.gpr[3] = 0;
-    m.cpu.timebase = u64(rtc_seconds_since_2000(0) + 946684800ull) * 40500000ull / 4;
+    m.tb_base = u64(rtc_seconds_since_2000(0)) * (kCpuHz / kTbRatio); // OSTime counts from 2000-01-01
+    m.cpu.timebase = m.tb_base;
     m.module->restore(&m.cpu);
 
     // Eye of Providence is the renderer. No fallback: a failure here is
@@ -2030,14 +2480,46 @@ int main(int argc, char** argv) {
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_input(live_input);
 
+    // Direct GX: give the lifted core the renderer's typed stream and the
+    // open-draw lift callback. No FIFO byte path exists in this host.
+    {
+        auto cs = reinterpret_cast<bey::NimbusGxStream**>(dlsym(m.core_lib, "nimbus_gx_stream"));
+        auto ct = reinterpret_cast<const bey::NimbusGxApi**>(dlsym(m.core_lib, "nimbus_gx_table"));
+        if (!cs || !ct) die("lifted core has no Direct GX stream symbols (lift it with the gx_profile)");
+        *cs = m.eop.gx_stream();
+        *ct = m.eop.gx_api();
+        if (auto cur = reinterpret_cast<const volatile u32**>(dlsym(m.core_lib, "nimbus_gx_curthread")))
+            *cur = reinterpret_cast<const volatile u32*>(m.ram + 0xE4);
+        m.gp_buf = reinterpret_cast<u8*>(dlsym(m.core_lib, "sagas_gp_buf"));
+        m.gp_n = reinterpret_cast<u32*>(dlsym(m.core_lib, "sagas_gp_n"));
+        m.gx_draw_open = reinterpret_cast<unsigned*>(dlsym(m.core_lib, "nimbus_gx_draw_open"));
+        m.gx_draw_raw = reinterpret_cast<unsigned*>(dlsym(m.core_lib, "nimbus_gx_draw_raw"));
+        auto lift_slot = reinterpret_cast<void (**)(int)>(dlsym(m.core_lib, "nimbus_gx_lift"));
+        int* gp_direct = reinterpret_cast<int*>(dlsym(m.core_lib, "sagas_gp_direct"));
+        if (!m.gp_buf || !m.gp_n || !m.gx_draw_open || !lift_slot || !gp_direct)
+            die("lifted core is missing Direct GX symbols (expected a gx_profile lift)");
+        *lift_slot = &host_gx_lift;
+        *gp_direct = 1; // GX writes go through the core's gather-pipe buffer -> typed records
+    }
+
     // Pads start centred, no buttons (renderer window input arrives
     // through live_input).
     for (auto& p : m.pads) p = PadState{};
 
-    m.schedule(EV_VI, kVIFieldCycles);
+    m.schedule(EV_VI, kViHalfLineCycles);
     const auto wall_start = std::chrono::steady_clock::now();
     u64 last_pc = 0;
     int same_pc_slices = 0;
+    std::vector<u32> watch_pcs;
+    if (const char* w = std::getenv("BEY_WATCH_PC")) {
+        std::string s = w;
+        for (size_t i = 0; i <= s.size();) {
+            const size_t j = s.find(',', i);
+            watch_pcs.push_back(u32(std::strtoul(s.substr(i, j == std::string::npos ? j : j - i).c_str(), nullptr, 16)));
+            if (j == std::string::npos) break;
+            i = j + 1;
+        }
+    }
 
     while (!m.quit) {
         if (m.eop.closed()) {
@@ -2064,23 +2546,59 @@ int main(int argc, char** argv) {
         if (ext_pending && (m.cpu.msr & kMsrEE)) {
             if (m.opt.trace_exi > 0 && (m.pi_cause & Machine::PI_EXI))
                 std::fprintf(stderr, "[pi] delivering cause=%05x mask=%05x pc=%08x\n", m.pi_cause, m.pi_mask, m.cpu.pc);
+            static int irq_trace = -1;
+            if (irq_trace < 0) irq_trace = std::getenv("BEY_TRACE_IRQ") ? 60 : 0;
+            if (irq_trace > 0) {
+                --irq_trace;
+                std::fprintf(stderr, "[irq] t=%.4f pc=%08x cause=%05x mask=%05x msr=%08x\n",
+                             double(m.now) / double(kCpuHz), m.cpu.pc, m.pi_cause, m.pi_mask, m.cpu.msr);
+            }
             m.take_exception(&m.cpu, 0, 0x500, m.cpu.pc, 0);
+        } else if (m.dec_pending && (m.cpu.msr & kMsrEE)) {
+            m.dec_pending = false;
+            m.take_exception(&m.cpu, 0, 0x900, m.cpu.pc, 0);
         }
 
-        const s64 budget = s64(kSliceCycles);
+        // Budget: up to the next scheduled event (so it is taken on time),
+        // at most kSliceCycles. Spinning guest code returns to the host at
+        // that grain, which keeps the timebase and the device clocks the
+        // guest polls (AISCNT, VI beam) fine-grained.
+        const u64 nxt_ev = m.next_event_at();
+        const u64 to_ev = nxt_ev > m.now ? nxt_ev - m.now : 0;
+        const s64 budget = s64(std::min<u64>(to_ev, kSliceCycles));
         m.cpu.downcount = budget;
         const u64 before_pc = m.cpu.pc;
+        for (u32 wp : watch_pcs)
+            if (before_pc == wp && last_pc != wp)
+                std::fprintf(stderr, "[watchpc] pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x t=%.3f\n", u32(before_pc),
+                             m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], double(m.now) / double(kCpuHz));
         if (!m.execute(&m.cpu, m.cpu.pc)) {
-            char buf[160];
-            std::snprintf(buf, sizeof buf, "no lifted function at pc=%08x (no interpreter fallback exists)", u32(before_pc));
+            auto word_at = [&](u32 guest) -> u32 {
+                const uint8_t* q = m.ram_ptr(guest, 4);
+                return q ? rd32be(q) : 0xDEADBEEFu;
+            };
+            char buf[640];
+            std::snprintf(buf, sizeof buf,
+                          "no lifted function at pc=%08x (no interpreter fallback exists) lr=%08x srr0=%08x srr1=%08x msr=%08x r4=%08x r5=%08x ctxptr=%08x hand0=%08x hand1=%08x guard=%08x heapbase=%08x curheap=%08x",
+                          u32(before_pc), m.cpu.lr, m.cpu.srr0, m.cpu.srr1, m.cpu.msr, m.cpu.gpr[4], m.cpu.gpr[5],
+                          word_at(kRamBase + 0xC0u), word_at(kRamBase + 0x3000u), word_at(kRamBase + 0x3004u),
+                          word_at(0x802A2CB0u), word_at(0x802A3090u), word_at(0x80036564u));
+            m.dump_stack();
             die(buf);
         }
         s64 consumed = budget - m.cpu.downcount;
         if (consumed < 1) consumed = 1;
-        m.now += u64(consumed);
-        m.cpu.timebase += u64(consumed) / 4; // timebase runs at CPU/4
+        m.now += std::max<u64>(u64(consumed), m.slice_extra); // device stalls are part of the slice
+        m.slice_extra = 0;
+        m.cpu.timebase = m.tb_base + m.now / kTbRatio;        // timebase runs at CPU/12
+        gx_flush(m);  // the slice's typed records reach the renderer
+        pe_poll(m);
+        if (std::getenv("BEY_TRACE_SLICE"))
+            std::fprintf(stderr, "[slice] t=%.4f pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x r31=%08x\n",
+                         double(m.now) / double(kCpuHz), m.cpu.pc, m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5],
+                         m.cpu.gpr[31]);
 
-        if (m.cpu.pc == last_pc) {
+        if (m.cpu.pc == last_pc && (m.cpu.msr & kMsrEE)) {
             if (++same_pc_slices > 200) {
                 // The guest is spinning (usually on an interrupt it has
                 // enabled). Skip guest time to the next event instead of
@@ -2089,9 +2607,8 @@ int main(int argc, char** argv) {
                 // to an event the guest itself scheduled.
                 const u64 nxt = m.next_event_at();
                 if (nxt != UINT64_MAX && nxt > m.now && nxt - m.now < kVIFieldCycles * 2) {
-                    const u64 jump = nxt - m.now;
                     m.now = nxt;
-                    m.cpu.timebase += jump / 4;
+                    m.cpu.timebase = m.tb_base + m.now / kTbRatio;
                 }
                 same_pc_slices = 0;
             }
@@ -2111,7 +2628,35 @@ int main(int argc, char** argv) {
     }
 
     card_flush(m);
+    if (std::getenv("BEY_THREADS")) {
+        // SDK OSThread: context 0x000 (gpr at 0, lr 0x84, srr0 0x198), state 0x2C8 (u16),
+        // suspend 0x2CC, priority 0x2D0, queue 0x2DC, linkActive.next 0x2FC.
+        u32 th = rd32be(m.ram + 0xDC);
+        std::fprintf(stderr, "[threads] current=%08x\n", rd32be(m.ram + 0xE4));
+        for (int i = 0; th >= 0x80000000u && th < 0x81800000u && i < 32; ++i) {
+            const uint8_t* q = m.ram + (th & 0x01FFFFFFu);
+            const u32 sp = rd32be(q + 4);
+            std::fprintf(stderr, "[threads] %08x state=%u suspend=%d prio=%d queue=%08x srr0=%08x lr=%08x sp=%08x",
+                         th, rd16be(q + 0x2C8), int(rd32be(q + 0x2CC)), int(rd32be(q + 0x2D0)), rd32be(q + 0x2DC),
+                         rd32be(q + 0x198), rd32be(q + 0x84), sp);
+            for (int k = 0; k < 8 && sp >= 0x80000000u && sp < 0x81800000u; ++k) {
+                const u32 nsp = rd32be(m.ram + (sp & 0x01FFFFFFu));
+                if (nsp < 0x80000000u || nsp >= 0x81800000u) break;
+                std::fprintf(stderr, " %08x", rd32be(m.ram + (nsp & 0x01FFFFFFu) + 4));
+                const_cast<u32&>(sp) = nsp;
+            }
+            std::fprintf(stderr, "\n");
+            th = rd32be(q + 0x2FC);
+        }
+    }
     m.eop.sync();
+    std::fprintf(stderr, "[gx] typed stream: draws=%llu xf=%llu bp=%llu cp=%llu other=%llu fifo_records=%llu fifo_bytes=%llu; "
+                         "open-draw lifts=%llu spills=%llu\n",
+                 (unsigned long long)m.eop.tap_draw_records, (unsigned long long)m.eop.tap_xf_records,
+                 (unsigned long long)m.eop.tap_bp_records, (unsigned long long)m.eop.tap_cp_records,
+                 (unsigned long long)m.eop.tap_other_records, (unsigned long long)m.eop.tap_fifo_records,
+                 (unsigned long long)m.eop.tap_fifo_bytes, (unsigned long long)m.lift_draws,
+                 (unsigned long long)m.lift_spills);
     m.eop.close();
     std::fprintf(stderr, "beyblade-gc: stopped after %llu fields (%.2f guest seconds): %s\n",
                  (unsigned long long)m.fields, double(m.now) / double(kCpuHz),

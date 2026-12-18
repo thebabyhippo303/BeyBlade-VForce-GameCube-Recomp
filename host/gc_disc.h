@@ -27,6 +27,14 @@ class Disc {
     // boot code leaves it (guest 0x80000000). Returns false on bad data.
     bool load_dol_into(uint8_t* ram, std::string& error) const;
 
+    // The apploader's hand-off to the DOL: the FST copied to the top of
+    // guest RAM and the boot-info block at guest 0x80000020.. filled in
+    // (boot magic, memory size, console type, arena top, FST pointer and
+    // size, video mode, ARAM size, bus and CPU clocks). The SDK reads all
+    // of these in OSInit/DVDInit; a zero bus clock makes every OS alarm
+    // zero ticks long. Returns false on bad data.
+    bool write_boot_info(uint8_t* ram, uint32_t ram_size, uint32_t aram_size, std::string& error) const;
+
     // Read `length` bytes at a disc byte offset into RAM. Used by the
     // DVD/DI device. Offsets past the image read as zero.
     void read_at(uint64_t disc_offset, uint8_t* dst, uint64_t length) const;

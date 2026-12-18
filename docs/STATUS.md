@@ -1,73 +1,55 @@
-# Status — 2026-12-17 (first boot session)
+# Status — 2026-12-17 (boot bring-up, Direct GX)
 
-## Verified (observed in runs on this machine, EoP window session)
+Not playable yet. No gameplay frame has been shown and no fight has been
+reached. Everything below was observed in runs on the laptop with the EoP
+window session; nothing here is menu/title proof.
 
-- Lift: 2,345 guest functions compiled to `19B532.so` (Kit 07 pinned,
-  digests in `PROVENANCE.md`).
-- Host boots the DOL entry, runs SDK `OSInit` (arena print
-  `0x802b5c00 - 0x81700000`), EXI probe (IPL + card), SI login probe,
-  DSP reset/ROM hello, and periodic VI interrupts. IPL UART prints the
-  Dolphin SDK banners (EXI, SI, OS) to stderr.
-- Interrupts: external (`0x500` stub runner) and PPCSync `sc` (in-place
-  `sagas_sc_hle`) both work in practice — the game gets past them.
-- EoP session opens (Vulkan), presents the renderer's own loading
-  screen, and accepts stream writes. No game frame has been presented
-  yet (see fault below), so the window still shows the EoP loading
-  screen at the stop.
-- Hashi `gc-dev` contract test builds and passes (`ctest`).
+## Verified
 
-## Current fault (first loud stop after SDK init)
+- Lift: 2,345 guest functions, Kit 07, now with Direct GX hooks
+  (`gx_profile`): 269 Direct GX sites, 107 static records, core `GBTE70.so`.
+  This title's `GXBegin` keeps the vertex count in `r31` (Sagas: `r30`);
+  the lift needs that register variant (see PORTING.md).
+- GX goes out as typed Direct GX records only: in a 60-guest-second run,
+  370 draws plus 4,483 XF / 13,806 BP / 2,165 CP records, with
+  `fifo_records=0 fifo_bytes=0`. A raw gather-pipe write that reaches the
+  host is a loud stop. There is no FIFO path.
+- Boot block (apploader hand-off): FST at the top of RAM, memory size,
+  console type, arena top, ARAM size, bus/CPU clocks. The OS reports
+  `Memory 24 MB` and arena `0x802b3c00 - 0x817ffda0`.
+- Disc I/O: DVD inquiry and 20+ `A8` reads from the disc (DI register
+  halves, SR write-1-clear, and the command-timeout alarm all fixed).
+- Timers: timebase and decrementer at bus/4 (CPU/12); a decrementer
+  that expires with EE off stays pending until EE is on.
+- VI: half-line beam model with the four interrupt compare registers.
+- PE: draw-done and token interrupts driven by the renderer's
+  execution callbacks (`sagas_gx_stream_set_sync`).
+- AI: AICR / AIVR / AISCNT / AIIT; the SDK sample-rate calibration
+  (`__AI_SRC_INIT`) passes. AI-DMA completion raises DSPCR AIDINT.
+- DSP: ROM hello, boot-task upload (IRAM/DRAM/length/start) and the AX
+  microcode's `DSP_INIT` mail; CPU→DSP mailbox busy bit clears when read.
+- Locked L1 cache (0xE0000000, 16 KiB) with DMAU/DMAL DMA.
+- IPL ROM ANSI font (Yay0 OSFont archive generated from DejaVu Sans by
+  `scripts/make_ipl_font.py`; Nintendo's ROM font is not used).
+- Dispatch budget is bounded by the next event (≤4096 cycles), and
+  device-register accesses cost bus time, so polling loops see fine time.
+
+## Current stop
 
 ```
-[mmiowr] … EXI/SI/DSP init …
-[os] Arena : 0x802b5c00 - 0x81700000
-beyblade-gc: write to unmapped address (detail=8180000a pc=8000897c … t=0.020 fields=1)
+beyblade-gc: incomplete Direct GX draw at a command boundary (detail=0000002b pc=80022034 …)
 ```
 
-`pc=0x8000897c` is the block-zero loop in guest function `0x8000892c`
-(an alloc-and-zero helper: allocate `arg*16` bytes from the system heap,
-store ptr/size in a global descriptor, zero the block with 128-byte
-blocks, CTR = arg>>3). Its destination cursor walks from `0x800b1a7a`
-across all of RAM to `0x8180000a`. The loop count therefore comes from a
-size argument that is not the small sizes (`128`) every direct caller in
-the DOL passes — the value reaching `mtctr` is a pointer-sized number
-(~`0x5aa000` implied by coverage). The allocator it calls
-(`0x800491b0`, heap-indexed) reads the current-heap global at
-`0x80036564` and the heap-array pointer from SDA; one of those holds a
-pointer where an index/size is expected at this point in boot, i.e.
-some earlier init diverged. Direct callers found statically all pass
-`128`; the faulting call arrives without a normal return address in
-`lr` (stale), so its caller is not yet identified.
-
-Next step: identify that caller (break at the alloc helper with a
-condition on the size argument, or trace stores to the heap globals at
-`0x80036564` / SDA `-31536(r13)`), then find which earlier device answer
-steered init into it. Candidates not yet fully verified: IPL SRAM field
-layout, SI poll-mode slot layout, DSP INIT-task mail sequence.
+A 4-vertex quad (`0x87 00 04`, 10 bytes per vertex) opened by `GXBegin`
+at `0x80022030` is closed after 4 of its 40 vertex bytes. The game's next
+vertex store writes the constant 0, and the lifter's Direct GX pass treats
+a store block whose first value is a constant as the start of a new GX
+command (0 = NOP). That ends the open draw. Fix in progress: blocks that
+write while a draw is open must append to the draw.
 
 ## Not yet verified / not implemented
 
-- First presented frame, title screen, attract mode, gameplay (blocked
-  by the fault above). Menu/demo screenshots are not treated as proof
-  anywhere in this project.
-- GX via Direct GX typed records + `NIMBUS_GX_NO_FIFO=ON` EoP release
-  build (see PORTING.md). Current runs use the session FIFO lane.
-- AX mixing (mailbox-level only; DTK disc streaming decode *is* pushed
-  to EoP audio via Hashi, but no AX voices are mixed).
-- Memory-card save/load round-trip (empty-card first boot → save → reload).
-- Pad input beyond channel 0 centred/no-buttons (window input callback
-  is wired; not yet driven through menus because of the fault).
-- Channels 1–3 pads, EXI slot B, DVD audio buffer config details,
-  MI DMA, CP display-list execution beyond token-sync flushing.
-- Performance figures: none claimed (uncapped boot only; no sustained
-  fight exists yet to measure).
-
-## How to reproduce the fault
-
-```sh
-scripts/build_all.sh /path/to/Beyblade.iso ~/eye-of-providence-public/build/renderer/base/native/sagas/libsagas_live_graphics.so
-./build/beyblade-gc --core ../work/ppc/native/19B532.so --disc /path/to/Beyblade.iso \
-  --eop ~/eye-of-providence-public/build/renderer/base/native/sagas/libsagas_live_graphics.so \
-  --frames 300 --uncapped --status-every 100 --trace-di 20 --trace-si 20 --trace-dsp 20
-# stops at fields=1 with the write above; --trace-exi/--trace-mmio show init traffic
-```
+- First presented game frame, title, menus, gameplay, a fight.
+- AX mixing (mailbox level only; DTK streaming decode goes to EoP audio).
+- Memory-card save/reload round trip; pads beyond channel 0.
+- Linux/Windows/Android packaging, launcher flow, netplay.
