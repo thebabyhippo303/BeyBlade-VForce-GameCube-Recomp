@@ -77,6 +77,12 @@ direct host run, not the launcher or a package, so it is not release proof.
   consolation rematch also work. 58,800 fields in one run without a stop,
   19.7M typed draws, `fifo_bytes=0`.
 
+- Second live run (`mc3`, new player "CCddss" registered on the saved
+  card): tournament matches against Ray (Driger V2) and Goki played with
+  six launches in a row landing (the launch is timed off the INDICATOR
+  bar on the window feed), Bit-Beasts on both sides, Sleep Out results,
+  then a consolation rematch; BP went 1000 → 1040.
+
 ## Current state
 
 Fights are playable from the tournament. The launch needs A pressed while
@@ -94,7 +100,9 @@ pad in one run (not investigated yet).
   and programs 18 blocks and creates its save `bayblade2002` (GBTE70, 7
   blocks); ID, both directories and both block maps pass the SDK's checks;
   on the next boot the game reads all 7 blocks back. Not yet verified: a
-  player profile saved and continued after a restart.
+  player profile saved and continued after a restart (the game did not
+  write the card during tournament matches; it likely saves back in the
+  lobby, which was not reached in that run).
 - Stick Y was inverted until commit after fec94fa (fixed).
 
 ## Not yet verified / not implemented
