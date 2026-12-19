@@ -131,8 +131,8 @@ way), Windows/Android, netplay, and listening to the audio.
 ## Performance
 
 All numbers in this section were measured with the Eye of Providence
-**0.1.2** release. They have not been re-measured on 0.1.4 or on 0.1.5, which setup
-now downloads.
+**0.1.2** release. They have not been re-measured on 0.1.4, 0.1.5 or 0.1.6, which
+setup now downloads.
 
 **Correction (later on 12-18).** The host fired the second VI display
 interrupt of each frame half a line early, so this game, which renders a
@@ -365,7 +365,10 @@ this port:
   `1824c61`, `2da1430`), made for the Dino Thunder, Finding Nemo and Cars
   movies. All 69 EoP tests pass and its trial scene renders pixel-identical
   to 0.1.4; this game's boot was checked on it off screen (2,373 frames, no
-  flashed frame). `build_eop.sh` pins this release.
+  flashed frame).
+- **0.1.6** (tag commit `d5b8fdf`): a texture copy sampled through a larger
+  descriptor sits at its top-left, made for the Budokai shadows.
+  `build_eop.sh` pins this release; this game was not re-run on it.
 
 ## License and provenance
 
