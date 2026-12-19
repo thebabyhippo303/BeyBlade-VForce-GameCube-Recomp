@@ -19,9 +19,12 @@ DSP command is a loud stop that names itself.
 | ![The launch scene: "Here goes!" while the spin counter climbs](docs/screenshots/launch.png) | ![Dragoon V and Flash Leopard 2 colliding: "Feel the shock of the collision!!"](docs/screenshots/battle.png) |
 | ![Ozuma's Bit-Beast attack against our Defense](docs/screenshots/bit-beast.png) | ![Our Bit-Beast on B: "Go, my Bit Beast!"](docs/screenshots/go-bit-beast.png) |
 | ![Against Ray in the dark stadium, our Bit-Beast on Offense](docs/screenshots/ray-stadium.png) | ![A round ends: Sleep Out, "It stopped spinning! Game over!"](docs/screenshots/sleep-out.png) |
+| ![Free Battle against Tyson: the Gimmick screen, overlay at 60 FPS](docs/screenshots/gimmick-tyson.png) | ![A missed launch: "Oh no! Launch missed!!", both blades in the stadium](docs/screenshots/missed-launch.png) |
 
 All pictures are from the native port in the EoP window on Linux, played
-live with the keyboard (tournament matches against Ozuma and Ray).
+live with the keyboard (tournament matches against Ozuma and Ray). The last
+row is a Free Battle against Tyson, started from the launcher with the Eye of
+Providence 0.1.4 release.
 
 ## No game code or assets are in this repository
 
@@ -49,7 +52,7 @@ sudo apt-get install build-essential git cmake ninja-build clang-20 python3 pyth
 ## Quick start
 
 ```sh
-# 1. Once: download Eye of Providence 0.1.2 (checksum pinned), build the host,
+# 1. Once: download Eye of Providence 0.1.4 (checksum pinned), build the host,
 #    unpack and check your disc, lift and compile the game (all into ../work).
 scripts/setup.sh "/path/to/your/Beyblade disc or archive"
 
@@ -72,7 +75,7 @@ already have.
 
 ### Launcher
 
-![The launcher: disc, renderer, host and game ready; internal resolution, full screen, vertical sync, overlay and volume](docs/screenshots/launcher.png)
+![The launcher: disc, renderer (Eye of Providence 0.1.4 release), host and game ready; internal resolution, full screen, vertical sync, overlay and volume](docs/screenshots/launcher.png)
 
 **Choose disc…** takes an ISO, NKit ISO or an archive (unpacked once into
 `../work/disc`); the cover is your disc's own banner. **Set up…** runs
@@ -124,6 +127,10 @@ way), Windows/Android, netplay, and listening to the audio.
 `docs/STATUS.md` has the exact verified list and the open faults.
 
 ## Performance
+
+All numbers in this section were measured with the Eye of Providence
+**0.1.2** release. They have not been re-measured on 0.1.4, which setup now
+downloads.
 
 **Correction (later on 12-18).** The host fired the second VI display
 interrupt of each frame half a line early, so this game, which renders a
@@ -328,6 +335,10 @@ Times from this repository's history (CST), from the first commit.
   30 before). GPU draw-done and tokens are raised deterministically, so a
   replay is exact. The overlay's host statistics match the renderer's layout
   again (`gpu_wait` was dropped in the first performance commit).
+- **12-18 ~19:20** — Setup pins the Eye of Providence 0.1.4 release. Played
+  through the launcher with it on the laptop: a Free Battle against Tyson
+  (Gimmick screen, countdown, rounds in the stadium; both launches missed,
+  Tyson won 2-0 and his WIN card showed) with no loud stop.
 
 ## Changes made to Eye of Providence
 
@@ -341,12 +352,21 @@ release:
   and its trial scene renders pixel-identical to 0.1.1. Details and
   measurements: `PROVENANCE.md`.
 
+The port has since moved to later releases. Their changes were not made for
+this port:
+
+- **0.1.3** (EoP commit `7607433`): `sagas_gx_efb_peek_z`, GXPeekZ for hosts.
+- **0.1.4** (tag commit `c0dd6c3`): TMEM preload fixes (`8d5b4ef`,
+  `09f3cde`) and NaN light attenuation (`b6b670d`). All 69 EoP tests pass
+  and its trial scene renders pixel-identical to 0.1.3. `build_eop.sh` pins
+  this release.
+
 ## License and provenance
 
 The host, scripts, launcher and documents are **GPL-3.0-only** (`LICENSE`).
 The vendored Hashi components keep their MIT notice
 (`third_party/hashi/LICENSE-MIT.txt`). Nimbus Lifter (pinned Kit 07 commit),
-Eye of Providence (0.1.2 release) and the game disc are not bundled and stay
+Eye of Providence (0.1.4 release) and the game disc are not bundled and stay
 under their own terms. The AX and MusyX command handling was written from
 the CPU side of the public SDK reconstruction and the public MusyX runtime
 (AxioDL, CC0); no emulator code is used. Exact revisions, digests and

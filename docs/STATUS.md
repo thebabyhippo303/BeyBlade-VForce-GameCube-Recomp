@@ -1,10 +1,32 @@
-# Status — 2026-12-18 (60 pictures on screen; deterministic GPU sync; EoP 0.1.2)
+# Status — 2026-12-18 (60 pictures on screen; deterministic GPU sync; EoP 0.1.4)
 
 A fight has been played natively: launch, collisions, both Bit-Beast attacks
 and a Sleep Out result, driven live with keys in the EoP window on the laptop
 (computer use, run `fight4`, direct host run of the current tree; pictures and
 the launch clip are kept in the work folder, not in this repo). This was a
 direct host run, not the launcher or a package, so it is not release proof.
+
+## Eye of Providence 0.1.4 — 2026-12-18 (evening, CST)
+
+- `scripts/build_eop.sh` pins the Eye of Providence 0.1.4 release (tag
+  commit `c0dd6c3`, tarball SHA-256 `6c8d4ec6…44d8`). The changes since
+  0.1.2 were not made for this port (PROVENANCE "Renderer release used by
+  setup").
+- Played through the launcher on the laptop, ~19:20-19:27 (computer use, on
+  the SUNSHINE desktop): the launcher showed "Eye of Providence 0.1.4
+  (release)" ready; PLAY started `beyblade-gc` as the launcher's child with
+  the 0.1.4 library. New game, name entry, the BBA hall, Free Battle
+  stadium, 1P vs CPU, Normal stadium, against Tyson: the Gimmick screen
+  (overlay 60 FPS), the 3-2-1 countdown, the rounds in the stadium. Both
+  launches were missed (the player's timing); Tyson won 2-0 and the WIN card
+  showed. No loud stop.
+- Open observation, not a measurement: on the WIN card the overlay read
+  80 FPS, 79.96 Hz and Speed 89%; everywhere else in the run it read 60 FPS,
+  59.9-60 Hz and 100%. Not investigated.
+- The README "Performance" numbers were measured on 0.1.2 and have not been
+  re-measured on 0.1.4.
+- The recorded pad routes in `../work/smoke/*.pad` predate the later timing
+  fixes and no longer replay (see the ARAM DMA section below).
 
 ## ARAM DMA direction — 2026-12-18 (found by the Super Mario Sunshine port)
 

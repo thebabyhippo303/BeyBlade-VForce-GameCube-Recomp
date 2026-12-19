@@ -86,12 +86,22 @@ this repository (see `.gitignore`); they live in the per-user work folder
 
 ## Renderer release used by setup
 
-- Eye of Providence 0.1.2 Linux release
-  (https://github.com/thebabyhippo303/eye-of-providence/releases/tag/v0.1.2,
-  tag commit `b158e0c2f6729cc81bab5a3f04c37758373eeddd`), tarball
-  `eye-of-providence-0.1.2-linux-x86_64.tar.gz` SHA-256
-  `26eaa5d04a08844ba283b559c06ed027b3712f5ea9129435bde898be8c1f9e92`
-  (pinned in `scripts/build_eop.sh`; matches the release's `SHA256SUMS`).
+- Eye of Providence 0.1.4 Linux release, a GitHub pre-release published
+  2026-12-18 19:04 CST
+  (https://github.com/thebabyhippo303/eye-of-providence/releases/tag/v0.1.4,
+  tag commit `c0dd6c3daf0f74c8ac731071de3ef3f93c670fcd`), tarball
+  `eye-of-providence-0.1.4-linux-x86_64.tar.gz` SHA-256
+  `6c8d4ec6a961226e4a9200025a48833f2ba327dd0a6d263cfaf241ea9ca844d8`
+  (pinned in `scripts/build_eop.sh`). Changes since 0.1.2: 0.1.3 added
+  `sagas_gx_efb_peek_z` (EoP `7607433`); 0.1.4 added `8d5b4ef` and
+  `09f3cde` (TMEM preloads) and `b6b670d` (NaN light attenuation). None was
+  made for this port. 69/69 EoP tests; trial scene pixel-identical to 0.1.3.
+  Played through the launcher with this release on 2026-12-18 ~19:20 (see
+  `docs/STATUS.md`).
+- The recorded performance runs (README "Performance") used the 0.1.2
+  release (tag commit `b158e0c2f6729cc81bab5a3f04c37758373eeddd`, tarball
+  SHA-256 `26eaa5d04a08844ba283b559c06ed027b3712f5ea9129435bde898be8c1f9e92`)
+  and have not been repeated on 0.1.4.
   Before 2026-12-18 ~04:00 the port used 0.1.1 (tag commit `c34353e`,
   SHA-256 `d703e2a9…956d`).
 
@@ -113,6 +123,9 @@ tested there and released, and `scripts/build_eop.sh` pins that release.
   128–512 MiB), 8192 entries; `GC_TEX_ORIG_MB` overrides it in development
   builds. EoP's 69 tests pass; its bundled trial scene renders
   pixel-identical to 0.1.1. Effect on this port: see README "Performance".
+
+0.1.3 and 0.1.4 are later releases this port moved to; their changes are
+listed under "Renderer release used by setup" and are not this port's.
 
 ## Code adapted from the Nimbus host (owner's permission)
 
