@@ -54,7 +54,7 @@ sudo apt-get install build-essential git cmake ninja-build clang-20 python3 pyth
 ## Quick start
 
 ```sh
-# 1. Once: download Eye of Providence 0.1.5 (checksum pinned), build the host,
+# 1. Once: download Eye of Providence 0.1.6 (checksum pinned), build the host,
 #    unpack and check your disc, lift and compile the game (all into ../work).
 scripts/setup.sh "/path/to/your/Beyblade disc or archive"
 
@@ -372,7 +372,7 @@ this port:
 The host, scripts, launcher and documents are **GPL-3.0-only** (`LICENSE`).
 The vendored Hashi components are GPL-3.0, as upstream Hashi now is
 (`third_party/hashi/LICENSE`). Nimbus Lifter (pinned Kit 07 commit),
-Eye of Providence (0.1.5 release) and the game disc are not bundled and stay
+Eye of Providence (0.1.6 release) and the game disc are not bundled and stay
 under their own terms. The AX and MusyX command handling was written from
 the CPU side of the public SDK reconstruction and the public MusyX runtime
 (AxioDL, CC0); no emulator code is used. Exact revisions, digests and
