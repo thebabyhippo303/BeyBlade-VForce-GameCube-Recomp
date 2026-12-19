@@ -292,7 +292,7 @@ scripts/gate.sh                               # source rules (EoP required, no F
 | `scripts/build_eop.sh` · `build_host.sh` · `make_core.sh` | The renderer (release download or source build), the host, the lift |
 | `scripts/beydisc.py` | Disc check, archive import, banner |
 | `scripts/gate.sh` | Source gate: EoP required, no FIFO or emulator path |
-| `third_party/hashi/` | Vendored Hashi components (MIT): `gc-dev` (DTK, memory card, SRAM) and `gc-cheats` |
+| `third_party/hashi/` | Vendored Hashi components (GPL-3.0): `gc-dev` (DTK, memory card, SRAM) and `gc-cheats` |
 | `docs/PORTING.md` · `docs/STATUS.md` | How each piece was built · what is verified |
 
 ## Timeline
@@ -370,8 +370,8 @@ this port:
 ## License and provenance
 
 The host, scripts, launcher and documents are **GPL-3.0-only** (`LICENSE`).
-The vendored Hashi components keep their MIT notice
-(`third_party/hashi/LICENSE-MIT.txt`). Nimbus Lifter (pinned Kit 07 commit),
+The vendored Hashi components are GPL-3.0, as upstream Hashi now is
+(`third_party/hashi/LICENSE`). Nimbus Lifter (pinned Kit 07 commit),
 Eye of Providence (0.1.5 release) and the game disc are not bundled and stay
 under their own terms. The AX and MusyX command handling was written from
 the CPU side of the public SDK reconstruction and the public MusyX runtime

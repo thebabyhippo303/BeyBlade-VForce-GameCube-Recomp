@@ -55,8 +55,8 @@ this repository (see `.gitignore`); they live in the per-user work folder
 ## Borrowed components (copied, with notices preserved)
 
 - **Hashi `gc-dev`** (`third_party/hashi/components/gc-dev/`): DTK ADPCM
-  decoder, memory-card format/checksum/flash-id, SRAM defaults. MIT,
-  `third_party/hashi/LICENSE-MIT.txt`. Copied from the owner's local Hashi
+  decoder, memory-card format/checksum/flash-id, SRAM defaults. GPL-3.0,
+  `third_party/hashi/LICENSE`. Copied from the owner's local Hashi
   checkout (`~/hashi`, local HEAD `c06483abfe18f0b05ca2cd16762862ff0c3c20d3`;
   upstream https://github.com/thebabyhippo303/hashi-lib was at
   `7a2ee66aabcb1857e656ccbad5ac2f5701ded2de` when checked).
@@ -166,3 +166,11 @@ Until 2026-12-18 the owner's private `~/nimbus` tree was used only as a
 read-only reference for GameCube host register facts, per the owner's
 instruction. Since then the parts listed under "Code adapted from the
 Nimbus host" are in this repository, by the owner's permission.
+
+## Hashi
+
+`third_party/hashi` holds Hashi components (`gc-dev`: memory card, DTK, SRAM;
+`gc-cheats`). Upstream, https://github.com/thebabyhippo303/hashi-lib, is now
+licensed GPL-3.0 (its `LICENSE` at `5759a7031c9cbeef36b8af0333ca1bca4ca06981`,
+copied to `third_party/hashi/LICENSE`); its source files still carry the MIT SPDX
+header they had, as the copies here do.
