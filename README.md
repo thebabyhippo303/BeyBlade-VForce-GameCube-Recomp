@@ -1,5 +1,7 @@
 # Beyblade VForce: Super Tournament Battle · GameCube to Linux - Windows & Android coming soon
 
+If you stumbled upon this you are viewing a live experiment! Hopefully your favorite games will be finished by us or others (feel free to fork!) Windows and Android come soon. Visit us @ nimbusrecomp.org
+
 A native static-recompilation port of **Beyblade VForce: Super Tournament
 Battle** (GameCube, `GBTE70`) built with the TNRP method: the game's
 PowerPC code is lifted ahead of time to C (**Nimbus Lifter Kit 07**) and
