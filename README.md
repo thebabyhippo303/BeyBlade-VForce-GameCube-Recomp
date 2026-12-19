@@ -54,7 +54,7 @@ sudo apt-get install build-essential git cmake ninja-build clang-20 python3 pyth
 ## Quick start
 
 ```sh
-# 1. Once: download Eye of Providence 0.1.4 (checksum pinned), build the host,
+# 1. Once: download Eye of Providence 0.1.5 (checksum pinned), build the host,
 #    unpack and check your disc, lift and compile the game (all into ../work).
 scripts/setup.sh "/path/to/your/Beyblade disc or archive"
 
@@ -131,8 +131,8 @@ way), Windows/Android, netplay, and listening to the audio.
 ## Performance
 
 All numbers in this section were measured with the Eye of Providence
-**0.1.2** release. They have not been re-measured on 0.1.4, which setup now
-downloads.
+**0.1.2** release. They have not been re-measured on 0.1.4 or on 0.1.5, which setup
+now downloads.
 
 **Correction (later on 12-18).** The host fired the second VI display
 interrupt of each frame half a line early, so this game, which renders a
@@ -360,15 +360,19 @@ this port:
 - **0.1.3** (EoP commit `7607433`): `sagas_gx_efb_peek_z`, GXPeekZ for hosts.
 - **0.1.4** (tag commit `c0dd6c3`): TMEM preload fixes (`8d5b4ef`,
   `09f3cde`) and NaN light attenuation (`b6b670d`). All 69 EoP tests pass
-  and its trial scene renders pixel-identical to 0.1.3. `build_eop.sh` pins
-  this release.
+  and its trial scene renders pixel-identical to 0.1.3.
+- **0.1.5** (tag commit `2da1430`): the CPU-written XFB (`49ef132`,
+  `1824c61`, `2da1430`), made for the Dino Thunder, Finding Nemo and Cars
+  movies. All 69 EoP tests pass and its trial scene renders pixel-identical
+  to 0.1.4; this game's boot was checked on it off screen (2,373 frames, no
+  flashed frame). `build_eop.sh` pins this release.
 
 ## License and provenance
 
 The host, scripts, launcher and documents are **GPL-3.0-only** (`LICENSE`).
 The vendored Hashi components keep their MIT notice
 (`third_party/hashi/LICENSE-MIT.txt`). Nimbus Lifter (pinned Kit 07 commit),
-Eye of Providence (0.1.4 release) and the game disc are not bundled and stay
+Eye of Providence (0.1.5 release) and the game disc are not bundled and stay
 under their own terms. The AX and MusyX command handling was written from
 the CPU side of the public SDK reconstruction and the public MusyX runtime
 (AxioDL, CC0); no emulator code is used. Exact revisions, digests and

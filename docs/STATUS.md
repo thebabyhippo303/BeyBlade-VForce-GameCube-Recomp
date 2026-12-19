@@ -242,3 +242,4 @@ pad in one run (not investigated yet).
   controller on that port; no second controller was connected to test it,
   and no multiplayer mode has been played.
 - Windows/Android packaging, netplay.
+- 2026-12-19 02:35 Eye of Providence 0.1.5 (tag commit `2da1430`, the CPU-written XFB) pinned in `scripts/build_eop.sh`. This game's boot checked on the published 0.1.5 library off screen: no flashed frame.
