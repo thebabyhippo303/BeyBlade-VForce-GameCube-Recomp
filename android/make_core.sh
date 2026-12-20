@@ -62,59 +62,56 @@ fi
 
 OUT_DIR="$GW/android-core"
 mkdir -p "$OUT_DIR"
-OPT="${BEY_OPT:-O2}"
+OPT="${BEY_OPT:-O3}"
 JOBS="${JOBS:-$(nproc)}"
-echo "android/make_core.sh: cross-compiling $GAME for arm64-v8a (-$OPT, $JOBS jobs) -> $OUT_DIR/$GAME.so"
+FASTMEM="${BEY_FASTMEM:-1}"
+PSFAST="${BEY_PSFAST:-1}"
+SPLIT_COLD="${BEY_SPLIT_COLD:-1}"
+KEEP_UNSTRIPPED="${BEY_KEEP_UNSTRIPPED:-}"
+echo "android/make_core.sh: cross-compiling $GAME for arm64-v8a (-$OPT, fastmem=$FASTMEM, psfast=$PSFAST, split_cold=$SPLIT_COLD, $JOBS jobs) -> $OUT_DIR/$GAME.so"
 
-python3 - "$PPC" "$OUT_DIR" "$GAME" "$CC" "$STRIP" "$NM" "$OBJCOPY" "$OPT" "$JOBS" <<'PY'
+python3 - "$REPO_ROOT" "$PPC" "$OUT_DIR" "$GAME" "$CC" "$STRIP" "$NM" "$OBJCOPY" "$OPT" "$JOBS" "$FASTMEM" "$PSFAST" "$SPLIT_COLD" "$KEEP_UNSTRIPPED" <<'PY'
 import concurrent.futures
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-ppc_dir = Path(sys.argv[1])
-out_dir = Path(sys.argv[2])
-game = sys.argv[3]
-cc, strip, nm, objcopy = sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
-opt = sys.argv[8]
-jobs = int(sys.argv[9])
+repo_root = Path(sys.argv[1])
+ppc_dir = Path(sys.argv[2])
+out_dir = Path(sys.argv[3])
+game = sys.argv[4]
+cc, strip, nm, objcopy = sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+opt = sys.argv[9]
+jobs = int(sys.argv[10])
+use_fastmem = sys.argv[11] != "0"
+use_psfast = sys.argv[12] != "0"
+use_split_cold = sys.argv[13] != "0"
+keep_unstripped = sys.argv[14]
+
+sys.path.insert(0, str(repo_root / "scripts"))
+import psfast as psfast_mod
 
 res = json.loads((ppc_dir / "result.json").read_text())
 src_dir = ppc_dir / "source"
 plan = json.loads((src_dir / "build.json").read_text())
 
 
-def stage_arm64_source(orig_src: Path, stage_root: Path) -> Path:
-    dc_hdr = orig_src / "funcs" / "sagas_dc.h"
-    if not dc_hdr.is_file():
-        return orig_src
-    hdr_txt = dc_hdr.read_text()
-    if '__asm__("" : "+x"(z))' not in hdr_txt:
-        return orig_src
-    stage_root.mkdir(parents=True, exist_ok=True)
-    for entry in orig_src.iterdir():
-        if entry.name in ("funcs", "unity"):
-            sub = stage_root / entry.name
-            sub.mkdir()
-            for child in entry.iterdir():
-                if entry.name == "funcs" and child.name == "sagas_dc.h":
-                    (sub / child.name).write_text(hdr_txt.replace('__asm__("" : "+x"(z))', '__asm__("" : "+w"(z))'))
-                else:
-                    (sub / child.name).symlink_to(child)
-        else:
-            (stage_root / entry.name).symlink_to(entry)
-    return stage_root
-
-
-def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path):
-    croot = stage_arm64_source(tree_src, stage_dir)
+def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path, label: str):
+    croot, stats = psfast_mod.stage_tree(
+        tree_src, stage_dir, split_cold=use_split_cold, enable_psfast=use_psfast
+    )
+    print(f"  [{label}] psfast: {stats['functions']} functions, {stats['sites']} paired-single statements", flush=True)
     obj_sub.mkdir(parents=True, exist_ok=True)
-    flags = [*tree_plan["flags"], "-" + opt, "-fno-semantic-interposition"]
+    base_flags = [f for f in tree_plan["flags"] if not (use_fastmem and f == "-DNIMBUS_NO_FASTMEM")]
+    flags = [*base_flags, "-Ifuncs", "-" + opt, "-fno-semantic-interposition", "-ffunction-sections"]
+    if use_fastmem:
+        flags += ["-DNIMBUS_FM_NAKED_A64", "-DNIMBUS_FM_PRESERVE_STORE"]
 
     def compile_one(item):
         idx, rel = item
@@ -123,28 +120,36 @@ def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path
         return obj
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        return list(pool.map(compile_one, enumerate(tree_plan["units"])))
+        return list(pool.map(compile_one, enumerate(tree_plan["units"]))), stats
 
 
 t0 = time.monotonic()
 total_units = len(plan["units"])
+ps_summary = {}
 with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
     tmp_path = Path(tmp)
-    objects = compile_tree(src_dir, plan, tmp_path / "src_main", tmp_path / "obj_main")
+    objects, st_main = compile_tree(src_dir, plan, tmp_path / "src_main", tmp_path / "obj_main", "main")
+    ps_summary["main"] = st_main
     exports = list(plan.get("exports", []))
     if (src_dir / "nimbus_hand_gx.h").is_file() and "nimbus_gx_stream" not in exports:
         exports.append("nimbus_gx_stream")
+    if use_fastmem:
+        for fm_sym in ("sagas_fastmem_base", "sagas_fastmem_extable"):
+            if fm_sym not in exports:
+                exports.append(fm_sym)
 
     for img in res.get("images", []):
         prefix = img["prefix"]
         img_src = ppc_dir / img["source"]
         img_plan = json.loads((img_src / "build.json").read_text())
         total_units += len(img_plan["units"])
-        parts = compile_tree(img_src, img_plan, tmp_path / f"src_{prefix}", tmp_path / f"obj_{prefix}")
+        parts, st_img = compile_tree(img_src, img_plan, tmp_path / f"src_{prefix}", tmp_path / f"obj_{prefix}", prefix)
+        ps_summary[prefix] = st_img
         joined = tmp_path / f"{prefix}image.o"
         subprocess.run([cc, "-r", "-nostdlib", "-o", str(joined), *map(str, parts)], check=True)
         listing = subprocess.check_output([nm, "--defined-only", "--extern-only", str(joined)], text=True)
-        names = sorted({line.split()[-1] for line in listing.splitlines() if line.split()})
+        names = sorted({line.split()[-1] for line in listing.splitlines()
+                        if line.split() and not line.split()[-1].startswith("__start_") and not line.split()[-1].startswith("__stop_")})
         renames = tmp_path / f"{prefix}renames.txt"
         renames.write_text("".join(f"{n} {prefix}{n}\n" for n in names))
         subprocess.run([objcopy, f"--redefine-syms={renames}", str(joined)], check=True)
@@ -152,7 +157,14 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
         exports.extend(prefix + e for e in img_plan.get("exports", []))
 
     raw_so = tmp_path / f"{game}.so"
-    subprocess.run([cc, "-shared", "-Wl,-z,defs", "-Wl,-Bsymbolic-functions", "-o", str(raw_so), *map(str, objects), "-lm"], check=True)
+    link_flags = ["-shared", "-Wl,-z,defs", "-Wl,-Bsymbolic-functions"]
+    if use_split_cold:
+        link_flags.append("-Wl,-z,keep-text-section-prefix")
+    subprocess.run([cc, *link_flags, "-o", str(raw_so), *map(str, objects), "-lm"], check=True)
+    if keep_unstripped:
+        kp = Path(keep_unstripped)
+        kp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(raw_so, kp)
     subprocess.run([strip, "--strip-unneeded", str(raw_so)], check=True)
 
     sym_out = subprocess.check_output([nm, "-D", "--defined-only", str(raw_so)], text=True)
@@ -174,6 +186,9 @@ meta = {
     "id": game,
     "abi": "arm64-v8a",
     "optimization": opt,
+    "fastmem": use_fastmem,
+    "psfast": ps_summary if use_psfast else False,
+    "split_cold": use_split_cold,
     "compilation_units": total_units,
     "images": [i["prefix"] for i in res.get("images", [])],
     "module": f"{game}.so",
@@ -183,5 +198,5 @@ meta = {
 }
 (out_dir / "result-android.json").write_text(json.dumps(meta, indent=2) + "\n")
 print(f"android/make_core.sh: built {dst_so} ({total_units} units, {len(res.get('images', []))} REL image(s), "
-      f"{dst_so.stat().st_size / (1024*1024):.1f} MiB, {elapsed}s, sha256 {digest[:16]}...)")
+      f"fastmem={use_fastmem}, {dst_so.stat().st_size / (1024*1024):.1f} MiB, {elapsed}s, sha256 {digest[:16]}...)")
 PY

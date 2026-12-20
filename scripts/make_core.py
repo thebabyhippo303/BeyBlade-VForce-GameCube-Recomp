@@ -27,10 +27,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import beydisc as discmod  # noqa: E402
+import psfast as psfast_mod  # noqa: E402
 
 WINDOWS = os.name == "nt"
 WORK_ENV = "BEY_WORK"
 OPT_ENV = "BEY_OPT"
+FASTMEM_ENV = "BEY_FASTMEM"
+PSFAST_ENV = "BEY_PSFAST"
+SPLIT_COLD_ENV = "BEY_SPLIT_COLD"
 NO_WSL_ENV = "BEY_NO_WSL"
 KIT_COMMIT = "70c9e2c9b58d974e8929e955878f051981de7795"
 KIT_ZIP_URL = f"https://github.com/thebabyhippo303/Nimbus-Lifter/archive/{KIT_COMMIT}.zip"
@@ -345,7 +349,7 @@ def prefix_image_objects(nm_bin, objcopy_bin, objs, prefix, tmp_dir):
         listing = subprocess.check_output([str(nm_bin), "--defined-only", "--extern-only", str(o)], text=True)
         for line in listing.splitlines():
             parts = line.split()
-            if parts:
+            if parts and not parts[-1].startswith("__start_") and not parts[-1].startswith("__stop_"):
                 defined.add(parts[-1])
     defined -= {"roundeven", "memcpy", "memset", "memmove", "fabs", "sqrt", "floor", "ceil"}
     renames = tmp_dir / f"{prefix}renames.txt"
@@ -396,7 +400,10 @@ def main(argv):
         nm_bin = find_tool(cc, "nm")
         objcopy_bin = find_tool(cc, "objcopy")
 
-    opt = os.environ.get(OPT_ENV) or "O2"
+    opt = os.environ.get(OPT_ENV) or "O3"
+    use_fastmem = os.environ.get(FASTMEM_ENV, "1") != "0"
+    use_psfast = os.environ.get(PSFAST_ENV, "1") != "0"
+    use_split_cold = (not coff_pe) and (os.environ.get(SPLIT_COLD_ENV, "1") != "0")
     jobs = int(os.environ.get("JOBS") or (os.cpu_count() or 4))
     started = time.monotonic()
 
@@ -439,21 +446,40 @@ def main(argv):
     obj_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        main_flags = [f for f in plan["flags"] if not (coff_pe and f == "-fPIC")] + [f"-{opt}"] + ([] if coff_pe else ["-fno-semantic-interposition"])
-        print(f"make_core: compiling main ({len(plan['units'])} units) at -{opt} ({jobs} jobs)...", flush=True)
-        objs = compile_units(cc, src_dir, plan["units"], main_flags, obj_dir / "main", jobs,
+        def build_flags(raw_flags):
+            flt = [f for f in raw_flags if not (coff_pe and f == "-fPIC") and not (use_fastmem and f == "-DNIMBUS_NO_FASTMEM")]
+            flt += ["-Ifuncs", f"-{opt}"]
+            if not coff_pe:
+                flt += ["-fno-semantic-interposition", "-ffunction-sections"]
+            if use_fastmem:
+                flt += ["-DNIMBUS_FM_NAKED", "-DNIMBUS_FM_NAKED_PLAIN"]
+            return flt
+
+        staged_main, st_main = psfast_mod.stage_tree(
+            src_dir, obj_dir / "src_main", split_cold=use_split_cold, enable_psfast=use_psfast
+        )
+        main_flags = build_flags(plan["flags"])
+        print(f"make_core: compiling main ({len(plan['units'])} units, psfast={st_main['sites']} sites, fastmem={use_fastmem}) at -{opt} ({jobs} jobs)...", flush=True)
+        objs = compile_units(cc, staged_main, plan["units"], main_flags, obj_dir / "main", jobs,
                              coff_pe=coff_pe, include_roundeven=True)
         req_exports = list(plan.get("exports", []))
         if src_uses_direct_gx(src_dir) and "nimbus_gx_stream" not in req_exports:
             req_exports.append("nimbus_gx_stream")
+        if use_fastmem:
+            for fm_sym in ("sagas_fastmem_base", "sagas_fastmem_extable"):
+                if fm_sym not in req_exports:
+                    req_exports.append(fm_sym)
 
         for img in res.get("images", []):
             prefix = img["prefix"]
             img_src = out / img["source"]
             img_plan = json.loads((img_src / "build.json").read_text(encoding="utf-8"))
-            img_flags = [f for f in img_plan["flags"] if not (coff_pe and f == "-fPIC")] + [f"-{opt}"] + ([] if coff_pe else ["-fno-semantic-interposition"])
-            print(f"make_core: compiling image {prefix} ({img['id']}, {len(img_plan['units'])} units)...", flush=True)
-            img_objs = compile_units(cc, img_src, img_plan["units"], img_flags, obj_dir / prefix, jobs,
+            staged_img, st_img = psfast_mod.stage_tree(
+                img_src, obj_dir / f"src_{prefix}", split_cold=use_split_cold, enable_psfast=use_psfast
+            )
+            img_flags = build_flags(img_plan["flags"])
+            print(f"make_core: compiling image {prefix} ({img['id']}, {len(img_plan['units'])} units, psfast={st_img['sites']} sites)...", flush=True)
+            img_objs = compile_units(cc, staged_img, img_plan["units"], img_flags, obj_dir / prefix, jobs,
                                      coff_pe=coff_pe, include_roundeven=False)
             prefix_image_objects(nm_bin, objcopy_bin, img_objs, prefix, obj_dir)
             objs.extend(img_objs)
@@ -466,7 +492,10 @@ def main(argv):
         if coff_pe:
             link_cmd += ["-Wl,--export-all-symbols", "-o", str(module), *map(str, objs)]
         else:
-            link_cmd += ["-Wl,-z,defs", "-Wl,-Bsymbolic-functions", "-o", str(module), *map(str, objs), "-lm"]
+            link_cmd += ["-Wl,-z,defs", "-Wl,-Bsymbolic-functions"]
+            if use_split_cold:
+                link_cmd.append("-Wl,-z,keep-text-section-prefix")
+            link_cmd += ["-o", str(module), *map(str, objs), "-lm"]
         subprocess.run(link_cmd, check=True)
     finally:
         shutil.rmtree(obj_dir, ignore_errors=True)

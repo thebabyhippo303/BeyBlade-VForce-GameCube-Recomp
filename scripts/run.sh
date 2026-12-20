@@ -30,7 +30,7 @@ DISC="$(python3 -I "$ROOT/scripts/beydisc.py" import "$DISC")"
 GAME="$(python3 -I "$ROOT/scripts/beydisc.py" info "$DISC" | cut -d" " -f1)"
 GW="$WORK/$GAME"
 
-HOST="$ROOT/build/beyblade-gc"
+HOST="$ROOT/build/kami-gc"
 [ -x "$HOST" ] || "$ROOT/scripts/build_host.sh"
 
 CORE="${BEY_CORE:-$(ls "$GW"/core/*.so "$GW"/ppc/native/*.so "$WORK"/ppc/native/*.so 2>/dev/null | head -1 || true)}"

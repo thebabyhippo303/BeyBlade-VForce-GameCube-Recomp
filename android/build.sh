@@ -33,7 +33,8 @@ if [ ! -f "$EOP/lib/arm64-v8a/libsagas_live_graphics.so" ]; then
 fi
 
 echo "== host (libmain.so)"
-cmake -S "$ROOT/android" -B "$B/native" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+KAMI="$(python3 -IB "$ROOT/scripts/kami.py" --work "$WORK")"
+cmake -S "$ROOT/android" -DKAMI_HOST_DIR="$KAMI" -B "$B/native" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release >/dev/null
 ninja -C "$B/native" main
 

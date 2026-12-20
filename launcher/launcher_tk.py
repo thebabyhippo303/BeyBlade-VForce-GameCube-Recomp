@@ -254,11 +254,11 @@ def main(L):
             return ""
         progress = ("in step", "in session", "joining", "looking for", "hosting", "joined;")
         for line in reversed(lines):
-            if not line.startswith("beyblade-gc: LAN: "):
+            if not line.startswith("kami-gc: LAN: "):
                 continue
             if any(w in line for w in progress):
                 return ""
-            return line[len("beyblade-gc: LAN: "):].replace("LAN: ", "")
+            return line[len("kami-gc: LAN: "):].replace("LAN: ", "")
         return ""
 
     def poll():

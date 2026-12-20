@@ -175,10 +175,9 @@ licensed GPL-3.0 (its `LICENSE` at `5759a7031c9cbeef36b8af0333ca1bca4ca06981`,
 copied to `third_party/hashi/LICENSE`); its source files still carry the MIT SPDX
 header they had, as the copies here do.
 
-## v0.1.0 Multi-Platform Upgrade (Linux, Windows x64, Android arm64, Cross-Platform LAN)
+## v0.1.0 Multi-Platform Upgrade & Shared Kami-No-Shinden Host (Linux, Windows x64, Android arm64, Cross-Platform LAN)
 
-- Pinned Nimbus Lifter bumped to `70c9e2c9b58d974e8929e955878f051981de7795`.
+- Pinned Nimbus Lifter bumped to `70c9e2c9b58d974e8929e955878f051981de7795`, compiled with `-O2 -fno-semantic-interposition` + `-Wl,-Bsymbolic-functions`.
 - Eye of Providence pinned to `0.1.7` on Linux/Windows desktop and `0.1.8` on Android arm64.
-- Added cross-platform UDP input-lockstep LAN (`host/gc_lan.cpp`), portable Windows x64 support (`host/os.h`,
-  `scripts/make_core.py`, `scripts/package_windows.ps1`, `launcher/launcher_tk.py`), and Android arm64
-  multi-image REL app & cross-compiler (`android/`), adapted from the GPL-3.0 SBK `v0.1.0` template (`9d565ee`).
+- Migrated from in-tree `host/` + `third_party/` onto the shared GPL-3.0 GameCube host **Kami-No-Shinden** (`https://github.com/thebabyhippo303/Kami-No-Shinden`, commit `3a2ebd531e27daf981d5ef1a7b0c7675885658e2`, tree SHA-256 `fccb2d7b4e694622fd283c4b2b544975d952756a24358e4712e5bce0471112bb`, pinned and staged into binary packages by `scripts/kami.py`), which was extracted directly from this port's host with all ARM64 slice-timer (`-48.5%` cycles), shared multi-REL `memfd`, zero-alloc `host_gx_lift`, latched `SelectThread` VI half-line skip, and `KMGL` cross-platform UDP input-lockstep LAN improvements.
+- Added portable Windows x64 multi-REL builders (`scripts/make_core.py`, `scripts/package_windows.sh`, `scripts/package_windows.ps1`, `launcher/launcher_tk.py`) and Android arm64 multi-image REL app & cross-compiler (`android/`), adapted from the GPL-3.0 SBK `v0.1.0` template (`9d565ee`).

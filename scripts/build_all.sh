@@ -27,6 +27,6 @@ if [ -n "$DISC" ]; then
   echo "build_all: core=$CORE"
   echo "build_all: eop=$EOP_LIB"
   echo "build_all: run it with:"
-  echo "  ./build/beyblade-gc --core $CORE --disc $DISC --eop $EOP_LIB"
+  echo "  ./build/kami-gc --core $CORE --disc $DISC --eop $EOP_LIB"
 fi
-echo "build_all: host built at build/beyblade-gc"
+echo "build_all: host built at build/kami-gc"

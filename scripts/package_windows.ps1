@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Build the downloadable Windows x64 package (..\work\windows\beyblade-windows-x86_64.zip):
-#   - prebuilt host (app\bin\beyblade-gc.exe, built with pinned LLVM-MinGW 20261215) plus full GPL-3.0 host source
+#   - prebuilt host (app\bin\kami-gc.exe, built with pinned LLVM-MinGW 20261215) plus full GPL-3.0 host source
 #   - pinned Eye of Providence 0.1.7 Windows x64 release (app\eye-of-providence-0.1.7-windows-x86_64\, SHA-256 checked)
 #   - launcher, lift profiles (70c9e2c), setup/lift scripts, PLAY.cmd, and empty work\ folder
 #   - zero game data, discs, cores or saves
@@ -16,7 +16,7 @@ $env:BEY_WORK = $Work
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\setup.ps1')
 if ($LASTEXITCODE) { throw 'package_windows: setup.ps1 failed' }
 
-$HostExe = Join-Path $Root 'build\beyblade-gc.exe'
+$HostExe = Join-Path $Root 'build\kami-gc.exe'
 if (-not (Test-Path $HostExe)) { throw "package_windows: missing built host $HostExe" }
 
 $EopVersion = '0.1.7'
@@ -34,11 +34,11 @@ if (Test-Path (Join-Path $OutDir 'stage')) { Remove-Item -Recurse -Force (Join-P
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 
 New-Item -ItemType Directory -Force (Join-Path $App 'bin'), (Join-Path $Stage 'work') | Out-Null
-Copy-Item $HostExe (Join-Path $App 'bin\beyblade-gc.exe')
+Copy-Item $HostExe (Join-Path $App 'bin\kami-gc.exe')
 
 $Strip = Join-Path $Work 'tools\llvm-mingw-20261215-ucrt-x86_64\bin\llvm-strip.exe'
 if (Test-Path $Strip) {
-    & $Strip --strip-unneeded (Join-Path $App 'bin\beyblade-gc.exe')
+    & $Strip --strip-unneeded (Join-Path $App 'bin\kami-gc.exe')
 }
 
 foreach ($f in @('LICENSE', 'PROVENANCE.md', 'README.md', 'CMakeLists.txt')) {
@@ -51,9 +51,12 @@ foreach ($f in @('LICENSE', 'PROVENANCE.md', 'README.md')) {
         Copy-Item (Join-Path $Root $f) (Join-Path $Stage $f)
     }
 }
-foreach ($d in @('docs', 'host', 'launcher', 'lift', 'scripts', 'third_party')) {
-    Copy-Item -Recurse (Join-Path $Root $d) (Join-Path $App $d)
+foreach ($d in @('docs', 'launcher', 'lift', 'scripts')) {
+    if (Test-Path (Join-Path $Root $d)) { Copy-Item -Recurse (Join-Path $Root $d) (Join-Path $App $d) }
 }
+$Py = if (Get-Command py.exe -ErrorAction SilentlyContinue) { 'py.exe' } else { 'python.exe' }
+& $Py -IB (Join-Path $Root 'scripts\kami.py') --work $Work --stage (Join-Path $App 'Kami-No-Shinden') | Out-Null
+if ($LASTEXITCODE) { throw 'package_windows: staging Kami-No-Shinden source failed' }
 Get-ChildItem -Recurse $App -Include '__pycache__', '*.pyc' -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item -Recurse $EopDir (Join-Path $App $EopName)
 

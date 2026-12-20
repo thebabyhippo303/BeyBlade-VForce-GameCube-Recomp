@@ -1,4 +1,14 @@
-# Status — 2026-12-18 (60 pictures on screen; deterministic GPU sync; EoP 0.1.4)
+# Status — 2026-12-20 (3-Platform Multi-REL Bring-Up on Shared Kami-No-Shinden `3a2ebd5`; EoP `0.1.7` / `0.1.8`)
+
+## 2026-12-20 — Windows 11 x64, Android arm64 (`3×` `1920×1440` at 60 FPS), & Shared `Kami-No-Shinden` Host
+
+- **Shared `Kami-No-Shinden` host (`3a2ebd5`):** Removed duplicated `host/` and `third_party/` trees; Linux (`build/kami-gc`), Windows (`app\bin\kami-gc.exe`), and Android (`libmain.so`) all build from the pinned `Kami-No-Shinden` repository via `scripts/kami.py` (`hashi_gc_dev` + `disc_table` `2/2` tests PASS, `scripts/gate.sh` PASS).
+- **Windows 11 x64 verified live through the extracted `beyblade-windows-x86_64.zip` Tk launcher** (Windows 11 PC with RTX 2080 SUPER, EoP `0.1.7`, `GBTE70.dll` combining `main.dol` + `menu.rel` `rel5_` + `battle.rel` `rel4_`): `launcher.py --check` all 4 green; clicked **PLAY** in Tk launcher -> New Game -> memory card save created -> 3D BBA Hall -> Free Battle vs Tyson (`battle.rel` `rel4_`) -> `F5`/`F7` state save/load round-trip -> successful launch -> collisions -> Round 2 `Sleep Out` `WINNER` at locked `59.9–60.2 FPS` (`1280×960`, `20,304,935` Direct GX draws, `fifo_records=0`, `fifo_bytes=0`, `50,049` fields, clean window close).
+- **Android arm64 verified live through the `org.nimbusrecomp.beyblade` launcher on Retroid Pocket 5** (Snapdragon 865, EoP `0.1.8`, `GBTE70.so` `51.1 MiB` sharing a single `memfd` across `main.dol` + `rel5_` + `rel4_`): selected disc & core in launcher -> New Game -> 3D BBA Hall -> Magne Stadium collision & Bit-Beast attacks vs Kane, Kai, and Ozuma -> hardware-PMU profiled (`4,000 Hz` `simpleperf`) and eliminated ARM64 Erratum 1418040 `steady_clock` kernel traps (`-48.5%` `SDLThread` CPU cycles) + latched `SelectThread` VI half-line spin -> verified running at **`3×` (`1920×1440`) locked `59.9 FPS` / `100%` speed / `134%` max headroom**!
+
+---
+
+# Earlier Status — 2026-12-18 (60 pictures on screen; deterministic GPU sync; EoP 0.1.4)
 
 A fight has been played natively: launch, collisions, both Bit-Beast attacks
 and a Sleep Out result, driven live with keys in the EoP window on the laptop

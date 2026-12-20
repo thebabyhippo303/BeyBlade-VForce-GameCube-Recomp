@@ -33,7 +33,7 @@ def work_dir():
 
 def host_program():
     """The host: BEY_HOST, else this checkout's build, else bin/ beside it (a Windows package)."""
-    name = "beyblade-gc.exe" if WINDOWS else "beyblade-gc"
+    name = "kami-gc.exe" if WINDOWS else "kami-gc"
     for c in (os.environ.get("BEY_HOST", ""), ROOT / "build" / name, ROOT / "bin" / name):
         if c and Path(c).is_file():
             return Path(c)

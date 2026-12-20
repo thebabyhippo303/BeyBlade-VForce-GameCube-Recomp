@@ -41,12 +41,17 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 
 *All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `0.1.4`.*
 
-### Launcher & Performance Overlay
+### Launcher, Windows 11 & Android arm64 (3× `1920×1440`)
 
-| Graphical Launcher | Stadium at 2× (`1280×960`) |
+| Linux GTK3 Launcher | Linux Stadium at 2× (`1280×960`) |
 | :---: | :---: |
 | ![The launcher: disc, renderer, host and game ready; internal resolution, full screen, vertical sync, overlay and volume](docs/screenshots/launcher.png) | ![Stadium at 2× through the launcher, performance overlay on](docs/screenshots/performance-overlay.png) |
 | *Disc, renderer, host & core checks; 1×–6× scale, VSync, overlay, volume* | *Stadium running at `60 FPS` / `100%` speed / `253%` max headroom* |
+
+| Windows 11 x64 Launcher & Match Result | Android arm64 (Retroid Pocket 5 at 3× `1920×1440`) |
+| :---: | :---: |
+| ![Windows 11 x64 launcher](docs/screenshots/windows-launcher.jpg) <br> *Windows 11 x64 portable Tk launcher (`kami-gc.exe`)* | ![Android arm64 launcher](docs/screenshots/android-launcher.png) <br> *Android arm64 launcher (`org.nimbusrecomp.beyblade`)* |
+| ![Windows 11 Sleep Out WINNER result](docs/screenshots/windows-result.jpg) <br> *Windows 11 x64 Free Battle Round 2 Sleep Out WINNER at 59.9 FPS* | ![Android 3x 1920x1440 stadium at 59.9 FPS](docs/screenshots/android-3x-stadium.png) <br> *Retroid Pocket 5 running 3× (`1920×1440`) at `59.9 FPS` / `100%` speed / `134%` max headroom* |
 
 ---
 
@@ -170,11 +175,11 @@ At the launcher's default 2× (`1280×960`), the stadium held **59.7 FPS avg** /
 
 ## Replay, Diagnostics & Tests
 
-Run options: `--frames N`, `--seconds N`, `--uncapped`, `--status-every N`, `--trace-{mmio,spr,di,si,dsp,exi} N`, `--save-dir DIR`, `--card-a FILE`, `--eop-dir DIR`, `--idle ADDR:SDA` (see `build/beyblade-gc --help`).
+Run options: `--frames N`, `--seconds N`, `--uncapped`, `--status-every N`, `--trace-{mmio,spr,di,si,dsp,exi} N`, `--save-dir DIR`, `--card-a FILE`, `--eop-dir DIR`, `--idle ADDR:SDA` (see `build/kami-gc --help`).
 
-- **Pad record/replay:** `BEY_PAD_RECORD=FILE`, `BEY_PAD_REPLAY=FILE`
-- **Tracing:** `BEY_TRACE_PAD`, `BEY_TRACE_MC`, `BEY_TRACE_PERF`, `BEY_TRACE_VI=LO:HI`, `BEY_TRACE_FIN=LO:HI`, `BEY_FRAME_LOG=FILE`, `BEY_DUMP_RAM=FILE`
-- **Performance toggles:** `BEY_DET_SYNC=0`, `BEY_PLACE=off`, `BEY_HUGETEXT=0`, `BEY_HUGERAM=0`
+- **Pad record/replay:** `KAMI_PAD_RECORD=FILE`, `KAMI_PAD_REPLAY=FILE`
+- **Tracing:** `KAMI_TRACE_PAD`, `KAMI_TRACE_MC`, `KAMI_TRACE_PERF`, `KAMI_TRACE_VI=LO:HI`, `KAMI_TRACE_FIN=LO:HI`, `KAMI_FRAME_LOG=FILE`, `KAMI_DUMP_RAM=FILE`
+- **Performance toggles:** `KAMI_DET_SYNC=0`, `KAMI_PLACE=off`, `KAMI_HUGETEXT=0`, `KAMI_HUGERAM=0`
 
 ```sh
 tests/smoke.sh ../work/ppc/native/*.so /path/to/disc.iso /path/to/libsagas_live_graphics.so 120
@@ -188,14 +193,12 @@ scripts/gate.sh                               # source rules (EoP required, no F
 
 | Path | What |
 | :--- | :--- |
-| `host/gc_host.cpp` | DOL/disc loader, Flipper device model, timing/interrupts, EoP Direct GX session, memory card, REL core switching |
-| `host/gc_ax.cpp` | AX DSP microcode frame work: SDK & MusyX command lists, ADPCM/PCM decode, resampling, mixing, AI-DMA |
-| `host/gc_lan.cpp` | Deterministic UDP LAN input lockstep with RAM hash verification |
-| `lift/` | Lift profiles (`main.dol`, `menu.rel`, `battle.rel`) and Direct GX descriptors |
+| `scripts/kami.py` | Fetches & verifies pinned **Kami-No-Shinden** (`3a2ebd5`) shared GPL-3.0 GameCube host (`kami-gc`: DOL/REL loader, Flipper devices, EoP Direct GX session, AX/MusyX audio, memory card, `KMGL` UDP LAN lockstep, Hashi `gc-dev` + `gc-cheats`) |
+| `CMakeLists.txt` | Thin CMake wrapper delegating `kami-gc` + `hashi_gc_dev` + `disc_table` tests to `Kami-No-Shinden` |
+| `lift/` | Lift profiles (`main.dol`, `menu.rel`, `battle.rel`), `rel-images.txt`, `idle.txt`, and Direct GX descriptors |
 | `launcher/launcher.py` | Graphical launcher (`--check` prints readiness without a window) |
 | `scripts/` | `setup.*`, `run.*`, `launcher.*`, `desktop.py`, `build_eop.sh`, `build_host.sh`, `make_core.*`, `package_windows.*`, `beydisc.py`, `gate.sh` |
-| `android/` | Android arm64 launcher & multi-REL core builders |
-| `third_party/hashi/` | Vendored Hashi components (`GPL-3.0-only`): `gc-dev` and `gc-cheats` |
+| `android/` | Android arm64 launcher & multi-REL core builders (`libmain.so` built from `Kami-No-Shinden`) |
 | `docs/PORTING.md` · `docs/STATUS.md` | Build methodology · verified list and open faults |
 
 ---
@@ -206,7 +209,7 @@ scripts/gate.sh                               # source rules (EoP required, no F
 - **`T+1h51m`–`T+2h31m`** — Direct GX boot (zero FIFO); `menu.rel` and `battle.rel` cores lifted and switched by PC.
 - **`T+3h18m`–`T+3h42m`** — AX/MusyX DSP frame mixing; memory card save/readback; **first natively played fights** (Ozuma, Ray, Goki).
 - **12-18** — Overlay telemetry, GTK launcher, archive import, single-core multi-REL lift (`709d190`), `-O2`/idle/affinity/2 MiB pages, EoP `0.1.2` texture cache fix (`0f2509e`), VI half-line fix (60 FPS on screen), deterministic GPU sync, EoP `0.1.4` launcher Free Battle vs. Tyson.
-- **12-20** — Multi-REL Windows x64 + Android arm64 builders (`6148009`), `-48.5%` ARM64 slice-timer fix + shared Android `memfd` (`ff88868`), latched `SelectThread` VI half-line skip (`d05d983` / `14eaa48`), pinned EoP `0.1.7`.
+- **12-20** — Multi-REL Windows x64 + Android arm64 builders (`6148009`), `-48.5%` ARM64 slice-timer fix + shared Android `memfd` (`ff88868`), latched `SelectThread` VI half-line skip (`d05d983` / `14eaa48`), pinned EoP `0.1.7`, and migrated onto shared **Kami-No-Shinden** (`3a2ebd5`, zero duplicated `host/` or `third_party/`).
 
 ## Changes Made to Eye of Providence
 
@@ -215,4 +218,4 @@ scripts/gate.sh                               # source rules (EoP required, no F
 
 ## License and Provenance
 
-Host, scripts, launcher, and docs are **GPL-3.0-only** ([`LICENSE`](LICENSE)). Vendored Hashi components are GPL-3.0-only (`third_party/hashi/LICENSE`). Nimbus Lifter (pinned Kit 07 commit), Eye of Providence (`0.1.7`), and the game disc are not bundled. AX/MusyX handling was written from the public SDK reconstruction and public MusyX runtime (AxioDL, CC0); no emulator code is used. Exact revisions and digests live in [`PROVENANCE.md`](PROVENANCE.md).
+Host, scripts, launcher, and docs are **GPL-3.0-only** ([`LICENSE`](LICENSE)). The shared GameCube host (**Kami-No-Shinden**, pinned in `scripts/kami.py` and staged into binary packages with its full GPL-3.0 source and Hashi `gc-dev` / `gc-cheats` notices) is **GPL-3.0-only**. Nimbus Lifter (pinned Kit 07 commit), Eye of Providence (`0.1.7`), and the game disc are not bundled in this repository. AX/MusyX handling was written from the public SDK reconstruction and public MusyX runtime (AxioDL, CC0); no emulator code is used. Exact revisions and digests live in [`PROVENANCE.md`](PROVENANCE.md).
