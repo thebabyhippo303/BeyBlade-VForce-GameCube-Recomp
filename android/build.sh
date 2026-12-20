@@ -57,9 +57,10 @@ cp "$ROOT/android/app/icon.png" "$RES/mipmap-xxhdpi/icon.png"
 "$ANDROID_BUILD_TOOLS/aapt2" link -o "$B/base.apk" -I "$ANDROID_JAR" --manifest "$ROOT/android/app/AndroidManifest.xml" \
   --java "$B/java" --auto-add-overlay "$B/res.zip" --min-sdk-version 30 --target-sdk-version 33
 SDLJ="$EOP/java"
-find "$ROOT/android/app/java" "$SDLJ" "$B/java" -name '*.java' > "$B/sources.txt"
-"$JAVA_HOME/bin/javac" -source 11 -target 11 -nowarn -encoding UTF-8 -cp "$ANDROID_JAR" -d "$B/classes" @"$B/sources.txt" 2>&1 | grep -v "^warning\|^Note:" || true
-"$ANDROID_BUILD_TOOLS/d8" --release --min-api 30 --lib "$ANDROID_JAR" --output "$B" $(find "$B/classes" -name '*.class')
+mapfile -d "" -t java_files < <(find "$ROOT/android/app/java" "$SDLJ" "$B/java" -name '*.java' -print0)
+"$JAVA_HOME/bin/javac" -source 11 -target 11 -nowarn -encoding UTF-8 -cp "$ANDROID_JAR" -d "$B/classes" "${java_files[@]}"
+mapfile -d "" -t classes < <(find "$B/classes" -name '*.class' -print0)
+"$ANDROID_BUILD_TOOLS/d8" --release --min-api 30 --lib "$ANDROID_JAR" --output "$B" "${classes[@]}"
 
 echo "== APK"
 cp "$B/base.apk" "$B/unsigned.apk"
