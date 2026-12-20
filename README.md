@@ -30,6 +30,17 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 
 ---
 
+## Cross-Platform `KMGL` LAN Lockstep (`Windows 11 x64` ↔ `Linux x86-64`)
+
+| `1P` Host — Windows 11 x64 (`GBTE70.dll`) | `2P` Joiner — Linux x86-64 (`GBTE70.so`) |
+| :---: | :---: |
+| <img src="docs/screenshots/windows-lan-battle-royal.png" alt="Beyblade VForce Windows 11 P1 host in 4P Battle Royal over KMGL LAN lockstep" width="380"> | <img src="docs/screenshots/linux-lan-battle-royal.png" alt="Beyblade VForce Linux x86-64 P2 joiner in 4P Battle Royal over KMGL LAN lockstep" width="380"> |
+| `59.7 FPS` · `140%` max · `71% CPU` · `Ping 18 ms (p95 35) delay 3 direct` | `59.9 FPS` · `171%` max · `58% CPU` · `Ping 18 ms (p95 33) delay 3 direct` |
+
+*Multi-REL (`main.dol` + `menu.rel` + `battle.rel`, `-O3` + `psfast`, `1280×960`): New Game → BBA registration → 3D BBA Hall → 4P Battle Royal (`1P` Windows + `2P` Linux + `3P` Kai CPU + `4P` Dunga CPU) → live 4-blade stadium collision combat → clean disconnect (`The other player left.`). **1,320/1,320 consecutive 24 MiB guest-RAM hash checks matched** across **`81,379` fields (`22.6 min`)**, **`22,292,465` typed Direct GX draws**, **`0` FIFO bytes**, **`0` desyncs**, and **`0` loud stops**.*
+
+---
+
 ## Tournament Gameplay Gallery
 
 | | |
@@ -117,7 +128,7 @@ Controllers attach automatically as Player 1 through Eye of Providence's SDL3 in
 
 - **Linux x86-64:** Playable natively — tournament matches with launches, collisions, Bit-Beast attacks on both sides, and Sleep Out results driven live in the EoP window; MusyX/AX audio mixed by the host; memory card creates and reads back saves.
 - **Windows x64 & Android arm64 (`14eaa48`):** Multi-REL `.dll` / `.so` builders, cross-platform UDP LAN lockstep, ARM64 `steady_clock` slice amortization, single shared Android `memfd`, zero-alloc `host_gx_lift`, and latched `SelectThread` VI half-line skip are implemented.
-- **Not yet verified / open:** continuing a saved player after a restart, 4-player controller gameplay, cross-platform LAN proof completion, listening to audio quality, and re-measuring the Linux performance tables below on EoP `0.1.7`. See [`docs/STATUS.md`](docs/STATUS.md) for the exact verified list and open faults.
+- **Not yet verified / open:** continuing a saved player after a restart, 4-player local controller gameplay, listening to audio quality, and re-measuring the Linux performance tables below on EoP `0.1.7`. See [`docs/STATUS.md`](docs/STATUS.md) for the exact verified list and open faults.
 
 ---
 
