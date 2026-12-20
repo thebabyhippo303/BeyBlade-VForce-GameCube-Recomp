@@ -5024,6 +5024,7 @@ int main(int argc, char** argv) {
         m.cpu.exception = 0;
         m.cpu.program_exception = 0;
         const bool ext_pending = (m.pi_cause & m.pi_mask) != 0;
+        bool skipped_idle = false;
         if (ext_pending && (m.cpu.msr & kMsrEE)) {
             idle_latched = false;
             if (m.opt.trace_exi > 0 && (m.pi_cause & Machine::PI_EXI))
@@ -5048,13 +5049,15 @@ int main(int argc, char** argv) {
                 m.idle_skipped += nxt - m.now;
                 m.now = nxt;
                 m.cpu.timebase = m.tb_base + m.now / kTbRatio;
-                goto host_poll_check;
+                skipped_idle = true;
+            } else {
+                idle_latched = false;
             }
-            idle_latched = false;
         } else {
             idle_latched = false;
         }
 
+        if (!skipped_idle) {
         // Budget: up to the next scheduled event (so it is taken on time),
         // at most kSliceCycles. Spinning guest code returns to the host at
         // that grain, which keeps the timebase and the device clocks the
@@ -5139,8 +5142,8 @@ int main(int argc, char** argv) {
             same_pc_slices = 0;
             last_pc = m.cpu.pc;
         }
+        }
 
-    host_poll_check:
         if (m.now >= next_host_poll_now || g_pace_reset) {
             next_host_poll_now = m.now + kHostPollCycles;
             auto t = std::chrono::steady_clock::now();
