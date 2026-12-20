@@ -4972,6 +4972,7 @@ int main(int argc, char** argv) {
     auto last_t = wall_start;
     u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
     double last_slept = 0, last_gpu_wait = 0;
+    bool idle_latched = false;
 
     auto run_loop = [&]() {
     while (!m.quit) {
@@ -5008,10 +5009,15 @@ int main(int argc, char** argv) {
                 g_state_load_path.clear();
                 last_pc = 0;
                 same_pc_slices = 0;
+                idle_latched = false;
             }
         }
         fire_events(m);
         if (m.quit) break;
+        if (idle_latched) {
+            pe_poll(m);
+            cp_update_irq(m);
+        }
 
         // External / decrementer interrupts are taken only at dispatch
         // boundaries, when the guest has them enabled.
@@ -5019,6 +5025,7 @@ int main(int argc, char** argv) {
         m.cpu.program_exception = 0;
         const bool ext_pending = (m.pi_cause & m.pi_mask) != 0;
         if (ext_pending && (m.cpu.msr & kMsrEE)) {
+            idle_latched = false;
             if (m.opt.trace_exi > 0 && (m.pi_cause & Machine::PI_EXI))
                 std::fprintf(stderr, "[pi] delivering cause=%05x mask=%05x pc=%08x\n", m.pi_cause, m.pi_mask, m.cpu.pc);
             static int irq_trace = -1;
@@ -5030,8 +5037,22 @@ int main(int argc, char** argv) {
             }
             m.take_exception(&m.cpu, 0, 0x500, m.cpu.pc, 0);
         } else if (m.dec_pending && (m.cpu.msr & kMsrEE)) {
+            idle_latched = false;
             m.dec_pending = false;
             m.take_exception(&m.cpu, 0, 0x900, m.cpu.pc, 0);
+        } else if (idle_latched && m.idle_pc && m.cpu.pc == m.idle_pc && (m.cpu.msr & kMsrEE)) {
+            // Avoid re-entering the lifted 8,192-cycle SelectThread spin on every non-interrupt VI half-line event.
+            const uint8_t* q = m.ram_ptr(m.cpu.gpr[13] + u32(m.idle_sda), 4);
+            const u64 nxt = m.next_event_at();
+            if (q && !rd32be(q) && nxt != UINT64_MAX && nxt > m.now) {
+                m.idle_skipped += nxt - m.now;
+                m.now = nxt;
+                m.cpu.timebase = m.tb_base + m.now / kTbRatio;
+                goto host_poll_check;
+            }
+            idle_latched = false;
+        } else {
+            idle_latched = false;
         }
 
         // Budget: up to the next scheduled event (so it is taken on time),
@@ -5096,6 +5117,7 @@ int main(int argc, char** argv) {
                 m.idle_skipped += nxt - m.now;
                 m.now = nxt;
                 m.cpu.timebase = m.tb_base + m.now / kTbRatio;
+                idle_latched = true;
             }
         }
         if (m.cpu.pc == last_pc && (m.cpu.msr & kMsrEE)) {
@@ -5118,6 +5140,7 @@ int main(int argc, char** argv) {
             last_pc = m.cpu.pc;
         }
 
+    host_poll_check:
         if (m.now >= next_host_poll_now || g_pace_reset) {
             next_host_poll_now = m.now + kHostPollCycles;
             auto t = std::chrono::steady_clock::now();
