@@ -401,7 +401,7 @@ def main(argv):
         objcopy_bin = find_tool(cc, "objcopy")
 
     opt = os.environ.get(OPT_ENV) or "O3"
-    use_fastmem = os.environ.get(FASTMEM_ENV, "1") != "0"
+    use_fastmem = os.environ.get(FASTMEM_ENV, "0" if coff_pe else "1") != "0"
     use_psfast = os.environ.get(PSFAST_ENV, "1") != "0"
     use_split_cold = (not coff_pe) and (os.environ.get(SPLIT_COLD_ENV, "1") != "0")
     jobs = int(os.environ.get("JOBS") or (os.cpu_count() or 4))
