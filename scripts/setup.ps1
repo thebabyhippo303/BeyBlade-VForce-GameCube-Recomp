@@ -123,12 +123,15 @@ if ($Disc) {
         Write-Host "setup: using the core you supplied in $(Join-Path $Gw 'core')"
     } elseif ($Lifted) {
         $ResFile = Join-Path $Gw 'ppc\result.json'
-        $Opt = if (Test-Path $ResFile) { ((Get-Content $ResFile -Raw | ConvertFrom-Json).optimization) } else { '?' }
-        $WantOpt = if ($env:BEY_OPT) { $env:BEY_OPT } else { 'O3' }
-        if (($Opt -ne $WantOpt) -and ($Opt -notin @('O2', 'O3'))) {
-            throw "setup: $(Join-Path $Gw 'ppc') was lifted at -$Opt; remove it and run Set up again for -$WantOpt"
+        $Meta = if (Test-Path $ResFile) { Get-Content $ResFile -Raw | ConvertFrom-Json } else { $null }
+        $Opt = $Meta.optimization
+        if (-not $Meta.core_build_ids.main -or $Meta.fastmem -or ($Opt -notin @('O2', 'O3')) -or ($env:BEY_OPT -and $Opt -ne $env:BEY_OPT)) {
+            Write-Host "setup: rebuilding $Game with checked memory from cached source"
+            & $PyExe @PyArgs (Join-Path $Root 'scripts\make_core.py') $Staged
+            if ($LASTEXITCODE) { throw "setup: rebuilding $Game failed" }
+        } else {
+            Write-Host "setup: core already lifted in $Gw (-$Opt)"
         }
-        Write-Host "setup: core already lifted in $Gw (-$Opt)"
     } elseif ((Test-Path (Join-Path $Root "lift\$Game\lift-profile.json")) -or (Test-Path (Join-Path $Root "lift\lift-profile.json"))) {
         Write-Host '== lift (Nimbus Lifter 70c9e2c, pinned)'
         & $PyExe @PyArgs (Join-Path $Root 'scripts\make_core.py') $Staged

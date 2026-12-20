@@ -27,6 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import beydisc as discmod  # noqa: E402
+import kami
 import psfast as psfast_mod  # noqa: E402
 
 WINDOWS = os.name == "nt"
@@ -458,11 +459,14 @@ def main(argv):
         staged_main, st_main = psfast_mod.stage_tree(
             src_dir, obj_dir / "src_main", split_cold=use_split_cold, enable_psfast=use_psfast
         )
+        stamp = kami.image_stamper(work)
+        build_ids = {"main": stamp(src_dir, staged_main, optimization=opt,
+                                   psfast=use_psfast, fastmem=use_fastmem)}
         main_flags = build_flags(plan["flags"])
         print(f"make_core: compiling main ({len(plan['units'])} units, psfast={st_main['sites']} sites, fastmem={use_fastmem}) at -{opt} ({jobs} jobs)...", flush=True)
         objs = compile_units(cc, staged_main, plan["units"], main_flags, obj_dir / "main", jobs,
                              coff_pe=coff_pe, include_roundeven=True)
-        req_exports = list(plan.get("exports", []))
+        req_exports = list(plan.get("exports", [])) + ["nimbus_core_build_id_v1"]
         if src_uses_direct_gx(src_dir) and "nimbus_gx_stream" not in req_exports:
             req_exports.append("nimbus_gx_stream")
         if use_fastmem:
@@ -477,42 +481,55 @@ def main(argv):
             staged_img, st_img = psfast_mod.stage_tree(
                 img_src, obj_dir / f"src_{prefix}", split_cold=use_split_cold, enable_psfast=use_psfast
             )
+            build_ids[prefix] = stamp(img_src, staged_img, optimization=opt,
+                                      psfast=use_psfast, fastmem=use_fastmem)
             img_flags = build_flags(img_plan["flags"])
             print(f"make_core: compiling image {prefix} ({img['id']}, {len(img_plan['units'])} units, psfast={st_img['sites']} sites)...", flush=True)
             img_objs = compile_units(cc, staged_img, img_plan["units"], img_flags, obj_dir / prefix, jobs,
                                      coff_pe=coff_pe, include_roundeven=False)
             prefix_image_objects(nm_bin, objcopy_bin, img_objs, prefix, obj_dir)
             objs.extend(img_objs)
+            req_exports.append(prefix + "nimbus_core_build_id_v1")
             req_exports.extend(prefix + e for e in img_plan.get("exports", []))
             if src_uses_direct_gx(img_src) and (prefix + "nimbus_gx_stream") not in req_exports:
                 req_exports.append(prefix + "nimbus_gx_stream")
 
         module = dst / f"{game}{ext}"
+        candidate = obj_dir / module.name
         link_cmd = [str(cc), "-shared"]
         if coff_pe:
-            link_cmd += ["-Wl,--export-all-symbols", "-o", str(module), *map(str, objs)]
+            link_cmd += ["-Wl,--export-all-symbols", "-o", str(candidate), *map(str, objs)]
         else:
             link_cmd += ["-Wl,-z,defs", "-Wl,-Bsymbolic-functions"]
             if use_split_cold:
-                link_cmd.append("-Wl,-z,keep-text-section-prefix")
-            link_cmd += ["-o", str(module), *map(str, objs), "-lm"]
+                # Prefer lld when available. GNU ld joins the cold section to
+                # .text by default, without needing the lld-specific option.
+                lld = cc.with_name("ld.lld")
+                if not lld.is_file():
+                    found = shutil.which("ld.lld-20") or shutil.which("ld.lld")
+                    lld = Path(found) if found else None
+                if lld:
+                    link_cmd.extend([f"--ld-path={lld}", "-Wl,-z,keep-text-section-prefix"])
+            link_cmd += ["-o", str(candidate), *map(str, objs), "-lm"]
         subprocess.run(link_cmd, check=True)
+        if coff_pe:
+            exports = subprocess.check_output([str(objdump), "-p", str(candidate)], text=True, errors="replace")
+        else:
+            exports = subprocess.check_output([str(nm_bin), "-D", "--defined-only", str(candidate)], text=True, errors="replace")
+        for req in req_exports:
+            if req not in exports:
+                raise RuntimeError(f"compiled module {module} is missing required export {req}")
+
+        mod_sha = sha256_file(candidate)
+        # Only replace a working core once linking and export checks succeed.
+        os.replace(candidate, module)
     finally:
         shutil.rmtree(obj_dir, ignore_errors=True)
 
-    if coff_pe:
-        exports = subprocess.check_output([str(objdump), "-p", str(module)], text=True, errors="replace")
-    else:
-        exports = subprocess.check_output([str(nm_bin), "-D", "--defined-only", str(module)], text=True, errors="replace")
-    for req in req_exports:
-        if req not in exports:
-            raise RuntimeError(f"compiled module {module} is missing required export {req}")
-
-    mod_sha = sha256_file(module)
-    res.update(status="compiled",
+    res.update(status="compiled", core_build_ids=build_ids,
                module=module.relative_to(out).as_posix(),
                module_sha256=mod_sha,
-               optimization=opt,
+               optimization=opt, fastmem=use_fastmem, split_cold=use_split_cold,
                elapsed_seconds=round(time.monotonic() - started, 3))
     res_path.write_text(json.dumps(res, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 

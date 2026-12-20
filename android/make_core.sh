@@ -70,7 +70,7 @@ SPLIT_COLD="${BEY_SPLIT_COLD:-1}"
 KEEP_UNSTRIPPED="${BEY_KEEP_UNSTRIPPED:-}"
 echo "android/make_core.sh: cross-compiling $GAME for arm64-v8a (-$OPT, fastmem=$FASTMEM, psfast=$PSFAST, split_cold=$SPLIT_COLD, $JOBS jobs) -> $OUT_DIR/$GAME.so"
 
-python3 - "$REPO_ROOT" "$PPC" "$OUT_DIR" "$GAME" "$CC" "$STRIP" "$NM" "$OBJCOPY" "$OPT" "$JOBS" "$FASTMEM" "$PSFAST" "$SPLIT_COLD" "$KEEP_UNSTRIPPED" <<'PY'
+python3 -IB - "$REPO_ROOT" "$PPC" "$OUT_DIR" "$GAME" "$CC" "$STRIP" "$NM" "$OBJCOPY" "$OPT" "$JOBS" "$FASTMEM" "$PSFAST" "$SPLIT_COLD" "$KEEP_UNSTRIPPED" <<'PY'
 import concurrent.futures
 import hashlib
 import json
@@ -95,6 +95,7 @@ use_split_cold = sys.argv[13] != "0"
 keep_unstripped = sys.argv[14]
 
 sys.path.insert(0, str(repo_root / "scripts"))
+import kami
 import psfast as psfast_mod
 
 res = json.loads((ppc_dir / "result.json").read_text())
@@ -106,6 +107,7 @@ def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path
     croot, stats = psfast_mod.stage_tree(
         tree_src, stage_dir, split_cold=use_split_cold, enable_psfast=use_psfast
     )
+    build_ids[label] = stamp(tree_src, croot, optimization=opt, psfast=use_psfast, fastmem=use_fastmem)
     print(f"  [{label}] psfast: {stats['functions']} functions, {stats['sites']} paired-single statements", flush=True)
     obj_sub.mkdir(parents=True, exist_ok=True)
     base_flags = [f for f in tree_plan["flags"] if not (use_fastmem and f == "-DNIMBUS_NO_FASTMEM")]
@@ -126,11 +128,13 @@ def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path
 t0 = time.monotonic()
 total_units = len(plan["units"])
 ps_summary = {}
+build_ids = {}
+stamp = kami.image_stamper(out_dir.parents[1])
 with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
     tmp_path = Path(tmp)
     objects, st_main = compile_tree(src_dir, plan, tmp_path / "src_main", tmp_path / "obj_main", "main")
     ps_summary["main"] = st_main
-    exports = list(plan.get("exports", []))
+    exports = list(plan.get("exports", [])) + ["nimbus_core_build_id_v1"]
     if (src_dir / "nimbus_hand_gx.h").is_file() and "nimbus_gx_stream" not in exports:
         exports.append("nimbus_gx_stream")
     if use_fastmem:
@@ -154,6 +158,7 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
         renames.write_text("".join(f"{n} {prefix}{n}\n" for n in names))
         subprocess.run([objcopy, f"--redefine-syms={renames}", str(joined)], check=True)
         objects.append(joined)
+        exports.append(prefix + "nimbus_core_build_id_v1")
         exports.extend(prefix + e for e in img_plan.get("exports", []))
 
     raw_so = tmp_path / f"{game}.so"
@@ -185,6 +190,7 @@ elapsed = round(time.monotonic() - t0, 2)
 meta = {
     "id": game,
     "abi": "arm64-v8a",
+    "core_build_ids": build_ids,
     "optimization": opt,
     "fastmem": use_fastmem,
     "psfast": ps_summary if use_psfast else False,
