@@ -6,7 +6,7 @@
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20Windows%2011%20x64%20%7C%20Android%20arm64-2f81f7.svg)](#quick-start)
-[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%2066909d0-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
+[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%208694df3-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
 [![Lifter: Nimbus Lifter](https://img.shields.io/badge/lifter-Nimbus%20Lifter%20Kit%2007-d29922.svg)](https://github.com/thebabyhippo303/Nimbus-Lifter)
 [![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%200.1.7-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
 [![Multiplayer](https://img.shields.io/badge/multiplayer-Local%20%2B%20UDP%20LAN%20lockstep-8957e5.svg)](#status)
@@ -85,11 +85,11 @@ The lift (Nimbus Lifter, pinned) builds one native core combining `main.dol`, `m
 
 ### Windows 11 x64
 
-Cross-build the downloadable Windows x64 archive on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows). Uses pinned LLVM-MinGW `20261215`, `scripts/kami.py` (`Kami-No-Shinden 66909d0`), and multi-image REL support (`scripts/make_core.py`) with `scripts/psfast.py` paired-single inlining, `-O3`, `.text.unlikely` cold-section splitting, and 4 GiB arena naked fastmem, producing `GBTE70.dll` with `rel5` and `rel4` symbols.
+Cross-build the downloadable Windows x64 archive on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows). Uses pinned LLVM-MinGW `20261215`, `scripts/kami.py` (`Kami-No-Shinden 8694df3`), and multi-image REL support (`scripts/make_core.py`) with `scripts/psfast.py` paired-single inlining, `-O3`, `.text.unlikely` cold-section splitting, and checked memory default (`BEY_FASTMEM=0`, avoiding Android ART `libsigchain` and Windows `KUSER_SHARED_DATA` conflicts), producing `GBTE70.dll` with `rel5` and `rel4` symbols.
 
 ### Android arm64
 
-Multi-REL `arm64-v8a` builders are live in `android/make_core.sh` and `android/build.sh` (NDK r29 + API 35, pinned to `Kami-No-Shinden 66909d0`). Embeds `lift/` `rel-images.txt` and `idle.txt` into `strings.xml`, shares a single `memfd` mapping across all REL aliases, and compiles cores with `-O3`, `scripts/psfast.py` paired-single register-local inlining (`63` functions / `3,741` statements), 4 GiB ARM64 naked fastmem (`-DNIMBUS_FM_NAKED_A64 -DNIMBUS_FM_PRESERVE_STORE`), and `.text.unlikely` cold `*_orig` section splitting.
+Multi-REL `arm64-v8a` builders are live in `android/make_core.sh` and `android/build.sh` (NDK r29 + API 35, pinned to `Kami-No-Shinden 8694df3`). Embeds `lift/` `rel-images.txt` and `idle.txt` into `strings.xml`, shares a single `memfd` mapping across all REL aliases, and compiles cores with `-O3`, `scripts/psfast.py` paired-single register-local inlining (`63` functions / `3,741` statements), checked memory by default (`BEY_FASTMEM=0`, avoiding ART `libsigchain` `SIGSEGV` traps), and `.text.unlikely` cold `*_orig` section splitting.
 
 ---
 
@@ -194,7 +194,7 @@ scripts/gate.sh                               # source rules (EoP required, no F
 
 | Path | What |
 | :--- | :--- |
-| `scripts/kami.py` | Fetches & verifies pinned **Kami-No-Shinden** (`66909d0`) shared GPL-3.0 GameCube host (`kami-gc`: DOL/REL loader, Flipper devices, EoP Direct GX session, AX/MusyX audio, memory card, `KMGL` UDP LAN lockstep, Hashi `gc-dev` + `gc-cheats`) |
+| `scripts/kami.py` | Fetches & verifies pinned **Kami-No-Shinden** (`8694df3`) shared GPL-3.0 GameCube host (`kami-gc`: DOL/REL loader, Flipper devices, EoP Direct GX session, AX/MusyX audio, memory card, `KMGL` UDP LAN lockstep, Hashi `gc-dev` + `gc-cheats`) |
 | `scripts/psfast.py` | Paired-single register-local lowerer, `cg_ps.h`, and `.text.unlikely` cold `*_orig` section splitter |
 | `CMakeLists.txt` | Thin CMake wrapper delegating `kami-gc` + `hashi_gc_dev` + `disc_table` + `retrace_wait` tests to `Kami-No-Shinden` |
 | `lift/` | Lift profiles (`main.dol`, `menu.rel`, `battle.rel`), `rel-images.txt`, `idle.txt`, and Direct GX descriptors |
@@ -211,7 +211,7 @@ scripts/gate.sh                               # source rules (EoP required, no F
 - **`T+1h51m`–`T+2h31m`** — Direct GX boot (zero FIFO); `menu.rel` and `battle.rel` cores lifted and switched by PC.
 - **`T+3h18m`–`T+3h42m`** — AX/MusyX DSP frame mixing; memory card save/readback; **first natively played fights** (Ozuma, Ray, Goki).
 - **12-18** — Overlay telemetry, GTK launcher, archive import, single-core multi-REL lift (`709d190`), `-O2`/idle/affinity/2 MiB pages, EoP `0.1.2` texture cache fix (`0f2509e`), VI half-line fix (60 FPS on screen), deterministic GPU sync, EoP `0.1.4` launcher Free Battle vs. Tyson.
-- **12-20** — Multi-REL Windows x64 + Android arm64 builders (`6148009`), `-48.5%` ARM64 slice-timer fix + shared Android `memfd` (`ff88868`), latched `SelectThread` VI half-line skip (`d05d983` / `14eaa48`), pinned EoP `0.1.7`, and migrated onto shared **Kami-No-Shinden** (`66909d0`, zero duplicated `host/` or `third_party/`).
+- **12-20** — Multi-REL Windows x64 + Android arm64 builders (`6148009`), `-48.5%` ARM64 slice-timer fix + shared Android `memfd` (`ff88868`), latched `SelectThread` VI half-line skip (`d05d983` / `14eaa48`), pinned EoP `0.1.7`, and migrated onto shared **Kami-No-Shinden** (`8694df3`, zero duplicated `host/` or `third_party/`).
 
 ## Changes Made to Eye of Providence
 
