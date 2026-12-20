@@ -434,8 +434,12 @@ def transform_func_text(text: str, split_cold: bool):
 
 def stage_tree(orig_src: Path, stage_root: Path, *, split_cold: bool = True, enable_psfast: bool = True):
     """Stage a compilation root at stage_root from orig_src without mutating orig_src."""
-    if stage_root.exists():
-        shutil.rmtree(stage_root)
+    orig_res = orig_src.resolve()
+    stage_res = stage_root.resolve()
+    if stage_res == orig_res or orig_res in stage_res.parents or stage_res in orig_res.parents:
+        raise ValueError(f"stage_root ({stage_root}) must not overlap orig_src ({orig_src})")
+    if stage_root.exists() and any(stage_root.iterdir()):
+        raise ValueError(f"stage_root ({stage_root}) already exists and is non-empty")
     stage_root.mkdir(parents=True, exist_ok=True)
     funcs_dir = orig_src / "funcs"
     if not funcs_dir.is_dir():
