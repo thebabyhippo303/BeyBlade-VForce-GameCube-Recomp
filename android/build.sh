@@ -16,6 +16,7 @@ OUT="$WORK/android"
 B="$OUT/build"
 : "${ANDROID_NDK:?set ANDROID_NDK}" "${ANDROID_BUILD_TOOLS:?set ANDROID_BUILD_TOOLS}" "${ANDROID_JAR:?set ANDROID_JAR}"
 : "${JAVA_HOME:?set JAVA_HOME}"
+export PATH="$JAVA_HOME/bin:$PATH"
 KEYSTORE="${BEY_KEYSTORE:-$OUT/beyblade-release.keystore}"
 mkdir -p "$OUT" "$B"
 

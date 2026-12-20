@@ -5,8 +5,19 @@
   "options": {
     "gx_profile": "dgx.json",
     "images": [
-      {"member": "menu.rel", "profile": "rel-menu-profile.json", "prefix": "rel5_"},
-      {"member": "battle.rel", "profile": "rel-battle-profile.json", "prefix": "rel4_"}
+      {
+        "member": "menu.rel",
+        "profile": "rel-menu-profile.json",
+        "prefix": "rel5_"
+      },
+      {
+        "member": "battle.rel",
+        "profile": "rel-battle-profile.json",
+        "prefix": "rel4_"
+      }
+    ],
+    "yield_points": [
+      "0x8004F0B4"
     ]
   }
 }

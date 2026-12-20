@@ -14,7 +14,7 @@ OUT="$WORK/windows"
 TOOLS="$WORK/tools"
 mkdir -p "$OUT" "$TOOLS"
 
-LLVM_MINGW=llvm-mingw-20261215-ucrt-x86_64-ubuntu-22.04-x86_64
+LLVM_MINGW=llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
 LLVM_TAR="$TOOLS/$LLVM_MINGW.tar.xz"
 CC="${MINGW_CC:-}"
 CXX="${MINGW_CXX:-}"

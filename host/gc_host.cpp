@@ -1746,17 +1746,20 @@ void host_gx_lift(int mode) {
         std::memcpy(l.head, m.gp_acc.empty() ? m.gp_buf : m.gp_acc.data(), 4);
     }
     if (u64(m.gp_acc.size()) + n >= open) {
-        const u32 used = open - u32(m.gp_acc.size());
-        std::vector<u8> draw;
-        draw.reserve(open);
-        draw.insert(draw.end(), m.gp_acc.begin(), m.gp_acc.end());
-        draw.insert(draw.end(), m.gp_buf, m.gp_buf + used);
         if (open < 3) m.loud_stop("open GX draw smaller than its header", open);
-        const u32 op = draw[0];
-        const u32 count = (u32(draw[1]) << 8) | u32(draw[2]);
-        m.eop.gx_draw(op, count, draw.data() + 3, open - 3u);
-        m.gp_acc.clear();
-        std::memmove(m.gp_buf, m.gp_buf + used, n - used);
+        const u32 used = open - u32(m.gp_acc.size());
+        if (m.gp_acc.empty()) {
+            const u32 op = m.gp_buf[0];
+            const u32 count = (u32(m.gp_buf[1]) << 8) | u32(m.gp_buf[2]);
+            m.eop.gx_draw(op, count, m.gp_buf + 3, open - 3u);
+        } else {
+            m.gp_acc.insert(m.gp_acc.end(), m.gp_buf, m.gp_buf + used);
+            const u32 op = m.gp_acc[0];
+            const u32 count = (u32(m.gp_acc[1]) << 8) | u32(m.gp_acc[2]);
+            m.eop.gx_draw(op, count, m.gp_acc.data() + 3, open - 3u);
+            m.gp_acc.clear();
+        }
+        if (n > used) std::memmove(m.gp_buf, m.gp_buf + used, n - used);
         *m.gp_n = n - used;
         *m.gx_draw_open = 0;
         ++m.lift_draws;
@@ -4012,6 +4015,9 @@ void apply_placement(Placement&) {}
 // ------------------------------------------------------------ cores
 #if defined(__ANDROID__)
 void* android_load_core(const std::string& path) {
+    static std::vector<std::pair<std::string, void*>> loaded;
+    for (const auto& kv : loaded)
+        if (kv.first == path) return kv.second;
     const int in = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (in < 0) return nullptr;
     struct stat st{};
@@ -4030,6 +4036,7 @@ void* android_load_core(const std::string& path) {
     ext.library_fd = mem;
     void* lib = android_dlopen_ext(path.c_str(), RTLD_NOW | RTLD_LOCAL, &ext);
     close(mem);   // (the mapping keeps the memory)
+    if (lib) loaded.emplace_back(path, lib);
     return lib;
 }
 #endif
@@ -4957,45 +4964,51 @@ int main(int argc, char** argv) {
         }
     }
 
+    u64 next_host_poll_now = 0;
+    u64 slices_since_poll = 0;
+    constexpr u64 kHostPollCycles = kVIFieldCycles / 16; // ~1.03 ms guest time (~16x per VI field)
+    auto pace_wall = wall_start;
+    u64 pace_now = 0;
+    auto last_t = wall_start;
+    u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
+    double last_slept = 0, last_gpu_wait = 0;
+
     auto run_loop = [&]() {
     while (!m.quit) {
-        if (m.eop.closed()) {
-            m.quit = true;
-            m.stop_reason = "renderer window closed";
-            break;
-        }
-        if (opt.max_seconds) {
-            const auto wall = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - wall_start).count();
-            if (u64(wall) >= opt.max_seconds) {
+        const bool do_poll = (m.now >= next_host_poll_now) || (++slices_since_poll >= 64) ||
+                             g_pace_reset || g_state_save.load(std::memory_order_relaxed) ||
+                             g_state_load.load(std::memory_order_relaxed);
+        if (do_poll) {
+            slices_since_poll = 0;
+            if (m.eop.closed()) {
                 m.quit = true;
-                m.stop_reason = "wall-clock limit";
+                m.stop_reason = "renderer window closed";
                 break;
             }
-        }
-        // Save states, between two dispatches: F5 / F7 in the window, Save / Load in the F1 menu.
-        if (SagasControlsHead* ctl = m.eop.controls()) {
-            if (ctl->save_request) {
-                ctl->save_request = 0;
-                g_state_save = true;
+            if (SagasControlsHead* ctl = m.eop.controls()) {
+                if (ctl->save_request) {
+                    ctl->save_request = 0;
+                    g_state_save.store(true, std::memory_order_relaxed);
+                }
+                if (ctl->load_request) {
+                    ctl->load_request = 0;
+                    g_state_load_path.assign(ctl->load_path, strnlen(ctl->load_path, sizeof ctl->load_path));
+                    g_state_load.store(true, std::memory_order_relaxed);
+                }
             }
-            if (ctl->load_request) {
-                ctl->load_request = 0;
-                g_state_load_path.assign(ctl->load_path, strnlen(ctl->load_path, sizeof ctl->load_path));
-                g_state_load = true;
+            if (m.lan_on && (g_state_save.load(std::memory_order_relaxed) || g_state_load.load(std::memory_order_relaxed))) {
+                g_state_save.store(false, std::memory_order_relaxed);
+                g_state_load.store(false, std::memory_order_relaxed);
+                g_state_load_path.clear();
+                std::fprintf(stderr, "beyblade-gc: LAN: save states are off while playing on the LAN\n");
             }
-        }
-        if (m.lan_on && (g_state_save.load() || g_state_load.load())) {
-            g_state_save = false;
-            g_state_load = false;
-            g_state_load_path.clear();
-            std::fprintf(stderr, "beyblade-gc: LAN: save states are off while playing on the LAN\n");
-        }
-        if (g_state_save.exchange(false)) save_state(m);
-        if (g_state_load.exchange(false)) {
-            load_state(m, g_state_load_path);
-            g_state_load_path.clear();
-            last_pc = 0;
-            same_pc_slices = 0;
+            if (g_state_save.load(std::memory_order_relaxed) && g_state_save.exchange(false)) save_state(m);
+            if (g_state_load.load(std::memory_order_relaxed) && g_state_load.exchange(false)) {
+                load_state(m, g_state_load_path);
+                g_state_load_path.clear();
+                last_pc = 0;
+                same_pc_slices = 0;
+            }
         }
         fire_events(m);
         if (m.quit) break;
@@ -5105,40 +5118,45 @@ int main(int argc, char** argv) {
             last_pc = m.cpu.pc;
         }
 
-        if (!opt.uncapped) {
-            // Pace wall time to guest time; only --uncapped runs go flat out
-            // (--frames and --seconds are stop conditions, not speed settings).
-            // Paced against a moving origin: when the guest falls more than
-            // 100 ms behind (startup, shader builds), the debt is dropped
-            // instead of being run off at full speed.
-            static auto pace_wall = wall_start;
-            static u64 pace_now = 0;
-            if (g_pace_reset) { // a loaded state moved guest time
-                pace_wall = std::chrono::steady_clock::now();
-                pace_now = m.now;
+        if (m.now >= next_host_poll_now || g_pace_reset) {
+            next_host_poll_now = m.now + kHostPollCycles;
+            auto t = std::chrono::steady_clock::now();
+            if (opt.max_seconds) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(t - wall_start).count();
+                if (u64(elapsed) >= opt.max_seconds) {
+                    m.quit = true;
+                    m.stop_reason = "wall-clock limit";
+                    break;
+                }
             }
-            auto wall = std::chrono::steady_clock::now() - pace_wall;
-            auto guest = std::chrono::milliseconds(u64((m.now - pace_now) * 1000 / kCpuHz));
-            if (wall > guest + std::chrono::milliseconds(100)) {
-                pace_wall = std::chrono::steady_clock::now();
-                pace_now = m.now;
-                wall = guest = {};
+            if (!opt.uncapped) {
+                // Pace wall time to guest time; only --uncapped runs go flat out
+                // (--frames and --seconds are stop conditions, not speed settings).
+                // Paced against a moving origin: when the guest falls more than
+                // 100 ms behind (startup, shader builds), the debt is dropped
+                // instead of being run off at full speed.
+                if (g_pace_reset) { // a loaded state moved guest time
+                    pace_wall = t;
+                    pace_now = m.now;
+                }
+                auto wall = t - pace_wall;
+                auto guest = std::chrono::milliseconds(u64((m.now - pace_now) * 1000 / kCpuHz));
+                if (wall > guest + std::chrono::milliseconds(100)) {
+                    pace_wall = t;
+                    pace_now = m.now;
+                    wall = guest = {};
+                }
+                if (guest > wall + std::chrono::milliseconds(2)) {
+                    const auto nap = guest - wall;
+                    std::this_thread::sleep_for(nap);
+                    m.slept += std::chrono::duration<double>(nap).count();
+                    t = std::chrono::steady_clock::now();
+                }
             }
-            if (guest > wall + std::chrono::milliseconds(2)) {
-                std::this_thread::sleep_for(guest - wall);
-                m.slept += std::chrono::duration<double>(guest - wall).count();
-            }
-        }
-        {
-            // Once per wall second: the performance overlay's numbers.
-            static auto last_t = wall_start;
-            static u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
-            static double last_slept = 0, last_gpu_wait = 0;
             if (g_pace_reset) { // a loaded state moved guest time and the counters
                 last_now = m.now; last_fields = m.fields; last_flips = m.xfb_flips; last_skip = m.idle_skipped;
                 g_pace_reset = false;
             }
-            const auto t = std::chrono::steady_clock::now();
             const double dt = std::chrono::duration<double>(t - last_t).count();
             if (dt >= 1.0) {
                 apply_placement(placement); // renderer workers that appeared since

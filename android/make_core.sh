@@ -114,7 +114,7 @@ def stage_arm64_source(orig_src: Path, stage_root: Path) -> Path:
 def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path):
     croot = stage_arm64_source(tree_src, stage_dir)
     obj_sub.mkdir(parents=True, exist_ok=True)
-    flags = [*tree_plan["flags"], "-" + opt]
+    flags = [*tree_plan["flags"], "-" + opt, "-fno-semantic-interposition"]
 
     def compile_one(item):
         idx, rel = item
@@ -152,7 +152,7 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
         exports.extend(prefix + e for e in img_plan.get("exports", []))
 
     raw_so = tmp_path / f"{game}.so"
-    subprocess.run([cc, "-shared", "-Wl,-z,defs", "-o", str(raw_so), *map(str, objects), "-lm"], check=True)
+    subprocess.run([cc, "-shared", "-Wl,-z,defs", "-Wl,-Bsymbolic-functions", "-o", str(raw_so), *map(str, objects), "-lm"], check=True)
     subprocess.run([strip, "--strip-unneeded", str(raw_so)], check=True)
 
     sym_out = subprocess.check_output([nm, "-D", "--defined-only", str(raw_so)], text=True)
