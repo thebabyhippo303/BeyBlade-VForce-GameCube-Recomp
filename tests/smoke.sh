@@ -6,6 +6,9 @@
 # missing lifted function) fails here with the stop line.
 #
 #   tests/smoke.sh CORE.so DISC.iso EOP.so [FRAMES]
+#
+# REL modules lifted into the core, if any (none on this disc), are passed the
+# way scripts/run.sh passes them (from ../work/rel-images.txt, BEY_WORK overrides).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,12 +25,16 @@ if [ -z "${DISPLAY:-}" ]; then
   exit 1
 fi
 
+WORK="${BEY_WORK:-$(dirname "$PWD")/work}"
+REL_IMAGES=()
+for rc in "$WORK/GBTE70/rel-images.txt" "$WORK/rel-images.txt" "$PWD/lift/rel-images.txt"; do
+  if [ -f "$rc" ]; then while read -r spec; do [ -n "$spec" ] && REL_IMAGES+=(--rel-image "$spec"); done < "$rc"; break; fi
+done
+
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 timeout 180 ./build/beyblade-gc \
-  --core "$CORE" --disc "$DISC" --eop "$EOP_LIB" \
-  --rel-image "5:0x8040BC40:0x804740C0:rel5_" --rel-image "4:0x8040BC40:0x804489A0:rel4_" \
-  --idle 0x8004F0B4:-31416 \
+  --core "$CORE" "${REL_IMAGES[@]}" --disc "$DISC" --eop "$EOP_LIB" \
   --eop-dir "$PWD/smoke-out/eop" \
   --save-dir "$PWD/smoke-out/saves" \
   --frames "$FRAMES" --uncapped --seconds 150 \

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
+// Copyright (c) 2026 The SMS GC TNRP contributors.
 #include "gc_ax.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
-namespace bey {
+namespace tnrp {
 namespace {
 
 using u8 = uint8_t;
@@ -36,6 +37,10 @@ enum : u32 {
     PB_RATIO_HI = 0xA6, PB_RATIO_LO = 0xA8, PB_FRAC = 0xAA,
     PB_LAST = 0xAC,         // last_samples[4]
     PB_LOOP_PS = 0xB4, PB_LOOP_YN1 = 0xB6, PB_LOOP_YN2 = 0xB8,
+    // Later SDKs (Power Rangers: Dino Thunder's AX, Dec 2003) add a low-pass block here: on, yn1, a0, b0. Older
+    // layouts have padding (zero) in its place. This frame does not apply the filter, so a voice that turns it on
+    // is a loud stop, never a silent difference.
+    PB_LPF_ON = 0xBA,
 };
 
 // Sample formats the accelerator decodes.
@@ -157,6 +162,18 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
             return false;
         }
         const u32 next = (u32(rd16(pb + PB_NEXT_HI)) << 16) | rd16(pb + PB_NEXT_LO);
+        // Diagnostics: BEY_TRACE_AXPB=N[:LIST] dumps the first N parameter blocks this frame walks (raw halves),
+        // from command list LIST on.
+        if (const char* t = std::getenv("BEY_TRACE_AXPB")) {
+            static long left = std::strtol(t, nullptr, 10);
+            static unsigned long long from = std::strchr(t, ':') ? std::strtoull(std::strchr(t, ':') + 1, nullptr, 10) : 0;
+            if (left > 0 && lists >= from) {
+                --left;
+                std::fprintf(stderr, "[axpb] list=%llu pb=%08x", (unsigned long long)lists, addr);
+                for (u32 i = 0; i < 0x100; i += 2) std::fprintf(stderr, "%s%04x", (i % 32) ? " " : "\n[axpb]  ", rd16(pb + i));
+                std::fprintf(stderr, "\n");
+            }
+        }
 
         // Parameter updates the CPU queued for each millisecond of the frame
         // (pairs of PB half index and value).
@@ -233,6 +250,10 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
                 load();
             }
             if (!running) continue;
+            if (rd16(pb + PB_LPF_ON) != 0) {
+                error = std::string("AX: voice low-pass filter on (not applied by this frame): ") + hex("pb", addr);
+                return false;
+            }
             if (d.format != FMT_ADPCM && d.format != FMT_PCM16 && d.format != FMT_PCM8) {
                 error = std::string("AX: voice sample format not decoded: ") + hex("format", d.format);
                 return false;
@@ -448,4 +469,4 @@ bool AxFrame::run(u8* ram, u32 ram_size, const u8* aram, u32 aram_size, u32 list
     return false;
 }
 
-} // namespace bey
+} // namespace tnrp

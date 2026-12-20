@@ -174,3 +174,11 @@ Nimbus host" are in this repository, by the owner's permission.
 licensed GPL-3.0 (its `LICENSE` at `5759a7031c9cbeef36b8af0333ca1bca4ca06981`,
 copied to `third_party/hashi/LICENSE`); its source files still carry the MIT SPDX
 header they had, as the copies here do.
+
+## v0.1.0 Multi-Platform Upgrade (Linux, Windows x64, Android arm64, Cross-Platform LAN)
+
+- Pinned Nimbus Lifter bumped to `70c9e2c9b58d974e8929e955878f051981de7795`.
+- Eye of Providence pinned to `0.1.7` on Linux/Windows desktop and `0.1.8` on Android arm64.
+- Added cross-platform UDP input-lockstep LAN (`host/gc_lan.cpp`), portable Windows x64 support (`host/os.h`,
+  `scripts/make_core.py`, `scripts/package_windows.ps1`, `launcher/launcher_tk.py`), and Android arm64
+  multi-image REL app & cross-compiler (`android/`), adapted from the GPL-3.0 SBK `v0.1.0` template (`9d565ee`).

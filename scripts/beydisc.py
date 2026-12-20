@@ -6,7 +6,7 @@ and read its banner. Standard library only; everything it writes goes to the
 private work folder, never into this repository.
 
   beydisc.py check DISC            game ID, main.dol SHA-256, verdict (exit 1 if wrong)
-  beydisc.py import ARCHIVE|DISC   stage the disc as WORK/disc/<name>.iso (7z/zip/iso)
+  beydisc.py import ARCHIVE|DISC   stage the disc as WORK/disc/<name>.iso (iso/gcm/7z/zip)
   beydisc.py banner DISC OUT.png   the disc's 96x32 banner as a PNG (launcher cover, icon)
   beydisc.py info DISC             game ID and the banner's title text
 """
@@ -17,13 +17,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 import zlib
 from pathlib import Path
 
 GAME_ID = "GBTE70"
-# main.dol of the USA disc the port was lifted from (PROVENANCE.md). A full ISO
-# and an NKit image of the same disc hold the same main.dol.
 DOL_SHA256 = "a064c55d3f1f043c2fbe4fbcb5661243bcc357cdbfa2134926469790d79794f0"
+GAMES = {
+    GAME_ID: ("Beyblade VForce: Super Tournament Battle", DOL_SHA256),
+}
 
 REPO = Path(__file__).resolve().parents[1]
 WORK = Path(os.environ.get("BEY_WORK") or REPO.parent / "work")
@@ -53,7 +55,7 @@ def files(disc):
         i = first
         while i < end:
             word, a, b = struct.unpack(">III", fst[i * 12:i * 12 + 12])
-            if word >> 24:  # directory: b is the index past its last entry
+            if word >> 24:
                 walk(i + 1, b, prefix + name(i) + "/")
                 i = b
             else:
@@ -89,43 +91,67 @@ def check(disc):
         gid = game_id(disc)
     except OSError as e:
         return False, f"cannot read {disc}: {e}"
-    if gid != GAME_ID:
+    if gid not in GAMES:
         return False, f"game ID {gid!r} is not {GAME_ID} (Beyblade VForce: Super Tournament Battle, USA)"
+    title, want = GAMES[gid]
     try:
         digest = dol_sha256(disc)
     except (OSError, struct.error) as e:
         return False, f"cannot read main.dol: {e}"
-    if digest != DOL_SHA256:
-        return False, f"{GAME_ID}, but main.dol differs (SHA-256 {digest[:16]}...): another revision is not supported"
-    return True, f"{GAME_ID}, main.dol verified"
+    if digest != want:
+        return False, f"{gid}, but main.dol differs (SHA-256 {digest[:16]}...): another revision is not supported"
+    return True, f"{gid} ({title}), main.dol verified"
 
 
 def is_disc(path):
     try:
         with open(path, "rb") as f:
             head = f.read(0x20)
-        return len(head) == 0x20 and struct.unpack(">I", head[0x1C:0x20])[0] == 0xC2339F3D  # GameCube magic
+        return len(head) == 0x20 and struct.unpack(">I", head[0x1C:0x20])[0] == 0xC2339F3D
     except OSError:
         return False
 
 
-def import_disc(src):
-    """Stage a disc (or the one disc inside a 7z/zip archive) under WORK/disc.
+def _find_7z():
+    exe = shutil.which("7z")
+    if exe:
+        return exe
+    if os.name == "nt":
+        for cand in (r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"):
+            if Path(cand).is_file():
+                return cand
+    return None
 
-    The archive type is read from its first bytes, not its name (a common
-    download is a 7z archive named .zip). Returns the staged path."""
+
+def import_disc(src):
+    """Stage a disc (or the one disc inside a zip/7z archive) under WORK/disc."""
     src = Path(src)
     dest_dir = WORK / "disc"
     dest_dir.mkdir(parents=True, exist_ok=True)
     if is_disc(src):
-        return src  # use it where it is
+        return src
     with open(src, "rb") as f:
         magic = f.read(6)
-    if not (magic.startswith(b"7z\xbc\xaf\x27\x1c") or magic.startswith(b"PK\x03\x04")):
+    if magic.startswith(b"PK\x03\x04"):
+        with zipfile.ZipFile(src) as zf:
+            discs = [n for n in zf.namelist() if n.lower().endswith((".iso", ".gcm"))]
+            if len(discs) != 1:
+                raise ValueError(f"expected one .iso/.gcm in {src.name}, found {len(discs)}")
+            out = dest_dir / Path(discs[0]).name
+            if out.exists() and check(out)[0]:
+                return out
+            with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
+                part = Path(tmp) / out.name
+                with zf.open(discs[0]) as fin, open(part, "wb") as fout:
+                    shutil.copyfileobj(fin, fout, length=1 << 20)
+                part.replace(out)
+            return out
+    if not magic.startswith(b"7z\xbc\xaf\x27\x1c"):
         raise ValueError(f"{src.name} is neither a GameCube disc nor a 7z/zip archive")
-    if not shutil.which("7z"):
-        raise ValueError("7z is needed to unpack the archive (install p7zip-full)")
-    listing = subprocess.run(["7z", "l", "-slt", "-ba", str(src)], capture_output=True, text=True, check=True).stdout
+    sz = _find_7z()
+    if not sz:
+        raise ValueError("7z is needed to unpack a 7z archive (install p7zip-full or 7-Zip)")
+    listing = subprocess.run([sz, "l", "-slt", "-ba", str(src)], capture_output=True, text=True, check=True).stdout
     names = [l[7:] for l in listing.splitlines() if l.startswith("Path = ")]
     discs = [n for n in names if n.lower().endswith((".iso", ".gcm"))]
     if len(discs) != 1:
@@ -134,7 +160,7 @@ def import_disc(src):
     if out.exists() and check(out)[0]:
         return out
     with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
-        subprocess.run(["7z", "e", "-y", f"-o{tmp}", str(src), discs[0]], check=True, capture_output=True)
+        subprocess.run([sz, "e", "-y", f"-o{tmp}", str(src), discs[0]], check=True, capture_output=True)
         Path(tmp, Path(discs[0]).name).replace(out)
     return out
 
@@ -156,7 +182,7 @@ def banner(disc):
     w, h = 96, 32
     px = bytearray(w * h * 4)
     i = 0x20
-    for ty in range(0, h, 4):  # 4x4 tiles of RGB5A3
+    for ty in range(0, h, 4):
         for tx in range(0, w, 4):
             for y in range(4):
                 for x in range(4):

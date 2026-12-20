@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-# Copyright (c) 2026 The Beyblade GC Template contributors.
+# Copyright (c) 2026 The SMS GC TNRP contributors.
 """Generate the host's IPL ROM ANSI font region (served at ROM 0x1FCF00).
 
 The SDK's OSInitFont reads 0x3000 bytes from IPL ROM 0x1FCF00, requires the

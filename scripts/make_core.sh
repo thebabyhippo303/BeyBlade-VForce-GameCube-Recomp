@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Lift Beyblade VForce (GBTE70) with the Nimbus Lifter (Kit 07, pinned) into
+# Lift one of this port's games (GBTE70) with the Nimbus Lifter (pinned commit 70c9e2c) into
 # one native core. The disc image and everything generated from it stay
 # OUTSIDE this repository (see .gitignore): this script writes only to $WORK
 # (default ../work next to this checkout).
 #
 #   scripts/make_core.sh /path/to/game.iso
 #
-# One lift, one module: main.dol plus the two REL modules the game links at
-# run time (menu.rel = module 5, battle.rel = module 4, both at 0x8040BC40),
-# taken from the disc by the lifter's "images" option. Each REL is lifted for
-# its run-time base and BSS (checked against a live OSLink of the same bytes)
-# and linked into the same .so with its symbols prefixed (rel5_, rel4_); the
-# host selects them with --rel-image ID:BASE:BSS:PREFIX.
+# One lift, one module: main.dol (these games have no REL modules). The game is
+# the disc's; its lift profile and Direct GX descriptor are in lift/<game id>/
+# (the descriptor comes from the lifter's dgx_game.py), and the lift goes to
+# $WORK/<game id>/ppc. A game with no profile yet is refused with that reason.
 #
 # The core is compiled at -O2 (BEY_OPT=O0..O3 overrides; the lifter's own
 # default is O0, a debugging build).
@@ -23,12 +21,12 @@
 # (result.json records the digests).
 set -euo pipefail
 
-KIT_COMMIT=709d190520b044e1b854244da6dfda9199e1de8b
+KIT_COMMIT=70c9e2c9b58d974e8929e955878f051981de7795
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${BEY_WORK:-$(dirname "$REPO_ROOT")/work}"
 DISC="${1:?usage: make_core.sh /path/to/game.iso}"
 
-LIFTER="${NIMBUS_LIFTER:-$WORK/Nimbus-Lifter-kit07}"
+LIFTER="${NIMBUS_LIFTER:-$WORK/Nimbus-Lifter}"
 if [ ! -x "$LIFTER/nimbus-lift" ]; then
   mkdir -p "$WORK"
   git clone https://github.com/thebabyhippo303/Nimbus-Lifter.git "$LIFTER"
@@ -38,15 +36,22 @@ if [ -z "${NIMBUS_LIFTER:-}" ] && [ "$(git -C "$LIFTER" rev-parse HEAD)" != "$KI
   git -C "$LIFTER" checkout -q "$KIT_COMMIT"
 fi
 "$LIFTER/nimbus-lift" --verify >/dev/null
-cp "$REPO_ROOT"/lift/*.json "$WORK/"
-
-OUT="$WORK/ppc"
+GAME="$(python3 -I "$REPO_ROOT/scripts/beydisc.py" info "$DISC" | cut -d" " -f1)"
+GW="$WORK/$GAME"
+PROF_DIR=""
+if [ -f "$REPO_ROOT/lift/$GAME/lift-profile.json" ]; then PROF_DIR="$REPO_ROOT/lift/$GAME";
+elif [ -f "$REPO_ROOT/lift/lift-profile.json" ]; then PROF_DIR="$REPO_ROOT/lift";
+else echo "make_core: $GAME has no lift profile yet (lift/README.md); put a core you have in $GW/core/ instead" >&2; exit 1; fi
+mkdir -p "$GW"
+cp "$PROF_DIR"/*.json "$GW/"
+for tf in rel-images.txt idle.txt; do [ -f "$PROF_DIR/$tf" ] && cp "$PROF_DIR/$tf" "$GW/$tf"; done
+OUT="$GW/ppc"
 if [ -e "$OUT" ]; then
   echo "make_core: $OUT already exists; remove it (or set BEY_WORK) to relift" >&2
   exit 1
 fi
 echo "make_core: lifting $DISC (Nimbus Lifter $(git -C "$LIFTER" rev-parse --short HEAD 2>/dev/null || echo local)) -> $OUT"
-(cd "$WORK" && "$LIFTER/nimbus-lift" --profile "$WORK/lift-profile.json" --input "$DISC" --out "$OUT" --compile --opt "${BEY_OPT:-O2}" --jobs "${JOBS:-$(nproc)}")
+(cd "$GW" && "$LIFTER/nimbus-lift" --profile "$GW/lift-profile.json" --input "$DISC" --out "$OUT" --compile --opt "${BEY_OPT:-O2}" --jobs "${JOBS:-$(nproc)}")
 
 python3 - "$OUT/result.json" <<'PY'
 import json, sys

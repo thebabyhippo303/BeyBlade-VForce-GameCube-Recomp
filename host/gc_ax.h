@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
+// Copyright (c) 2026 The SMS GC TNRP contributors.
 //
 // The AX DSP microcode's work, done by the host: one 5 ms frame per command
 // list. Written for this port from the CPU side of the lists, as the public
@@ -11,13 +11,13 @@
 // enveloped, mixed to the main and aux buses and written as the AI-DMA
 // buffer (big-endian s16 R, L frames). The fields the DSP owns are written
 // back to each PB, so the game sees voices advance, loop and stop.
-#ifndef BEYBLADE_GC_AX_H
-#define BEYBLADE_GC_AX_H
+#ifndef TNRP_GC_AX_H
+#define TNRP_GC_AX_H
 
 #include <cstdint>
 #include <string>
 
-namespace bey {
+namespace tnrp {
 
 class AxFrame {
   public:
@@ -40,6 +40,6 @@ class AxFrame {
     bool process_voices(uint8_t* ram, uint32_t ram_size, const uint8_t* aram, uint32_t aram_size, std::string& error);
 };
 
-} // namespace bey
+} // namespace tnrp
 
-#endif // BEYBLADE_GC_AX_H
+#endif // TNRP_GC_AX_H

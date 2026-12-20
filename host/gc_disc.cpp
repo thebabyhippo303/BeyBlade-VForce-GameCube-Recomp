@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
+// Copyright (c) 2026 The SMS GC TNRP contributors.
 #include "gc_disc.h"
 
 #include <algorithm>
@@ -8,7 +8,7 @@
 
 #include "cpu_abi.h"
 
-namespace bey {
+namespace tnrp {
 namespace {
 
 uint32_t be32(const uint8_t* p) {
@@ -42,12 +42,13 @@ bool Disc::load(const std::string& path, std::string& error) {
         error = "short read on input: " + path;
         return false;
     }
-    // A GameCube disc starts with the six-byte game id. Anything else is
-    // treated as a bare DOL (games are usually lifted from the disc, but
-    // a DOL alone is enough to boot the CPU side).
+    // A GameCube disc carries the disc magic word at 0x1C (its six-byte id
+    // ends in the maker code, which is not always digits: Natsume's is "E9").
+    // Anything else is treated as a bare DOL (games are usually lifted from
+    // the disc, but a DOL alone is enough to boot the CPU side).
     const uint8_t* b = image_.data();
-    const bool looks_disc = (b[0] >= 'A' && b[0] <= 'Z') && b[4] >= '0' && b[4] <= '9' && b[5] >= '0' &&
-                            b[5] <= '9' && be32(b + 0x420) != 0 && be32(b + 0x420) < size;
+    const bool looks_disc = size >= 0x440 && be32(b + 0x1C) == 0xC2339F3Du && be32(b + 0x420) != 0 &&
+                            be32(b + 0x420) < size;
     if (looks_disc) {
         is_disc_ = true;
         return parse_disc_header(error);
@@ -190,6 +191,7 @@ bool Disc::write_boot_info(uint8_t* ram, uint32_t ram_size, uint32_t aram_size, 
     constexpr uint32_t kBusHz = 162000000u;  // Flipper bus clock
     constexpr uint32_t kCpuHz = 486000000u;  // Gekko clock (3 x bus)
     uint32_t fst_addr = 0x80000000u + ram_size; // no FST (bare DOL): arena runs to the top
+    uint32_t arena_hi = fst_addr, bi2_addr = 0;
     uint32_t fst_max = 0;
     if (is_disc_) {
         const uint8_t* b = image_.data();
@@ -200,11 +202,18 @@ bool Disc::write_boot_info(uint8_t* ram, uint32_t ram_size, uint32_t aram_size, 
             error = "disc FST does not fit";
             return false;
         }
-        // The apploader puts the FST at the very top of RAM (32-byte
-        // aligned, room for the disc's stated maximum) and the arena ends
-        // just below it.
+        // The FST at the top of RAM (room for the stated maximum, 32-byte
+        // aligned), bi2 (the 0x2000 bytes at disc 0x440) just below it, ArenaHi
+        // 12 bytes lower than the FST's rule gives, as Harvest Moon's apploader
+        // (Sep 16 2003) leaves them. This disc's apploader (Apr 10 2002) gives
+        // the same value here: its FST maximum 0x1130 puts both rules at
+        // 0x817feec0, what the game reports on the reference ("Arena :
+        // 0x80295c80 - 0x817feec0").
         fst_addr = (0x80000000u + ram_size - fst_max) & ~31u;
+        arena_hi = (0x80000000u + ram_size - 12u - fst_max) & ~31u;
         std::memcpy(ram + (fst_addr - 0x80000000u), b + fst_offset, fst_size);
+        bi2_addr = fst_addr - 0x2000u;
+        std::memcpy(ram + (bi2_addr - 0x80000000u), b + 0x440, 0x2000);
         std::memcpy(ram, b, 0x20); // disc header: id, maker, disc number, version, streaming
     }
     wr32be(ram + 0x20, 0x0D15EA5Eu); // booted through the boot ROM
@@ -212,11 +221,14 @@ bool Disc::write_boot_info(uint8_t* ram, uint32_t ram_size, uint32_t aram_size, 
     wr32be(ram + 0x28, ram_size);    // physical memory size
     wr32be(ram + 0x2C, 0x10000006u); // console type: development hardware (OSReport goes out over the UART)
     wr32be(ram + 0x30, 0);           // ArenaLo: 0 = the SDK uses the end of the DOL
-    wr32be(ram + 0x34, fst_addr);    // ArenaHi
+    wr32be(ram + 0x34, arena_hi);    // ArenaHi
     wr32be(ram + 0x38, fst_addr);    // FST location
     wr32be(ram + 0x3C, fst_max);     // FST maximum length
     wr32be(ram + 0xCC, 0);           // video mode: NTSC
     wr32be(ram + 0xD0, aram_size);   // ARAM size
+    wr32be(ram + 0xEC, 0x80000000u + ram_size); // top of memory (as the apploader leaves it)
+    wr32be(ram + 0xF0, ram_size);    // simulated memory size
+    wr32be(ram + 0xF4, bi2_addr);    // bi2 (disc 0x440), 0 for a bare DOL
     wr32be(ram + 0xF8, kBusHz);
     wr32be(ram + 0xFC, kCpuHz);
     return true;
@@ -233,4 +245,4 @@ void Disc::read_at(uint64_t disc_offset, uint8_t* dst, uint64_t length) const {
         std::memset(dst + avail, 0, static_cast<size_t>(length - avail));
 }
 
-} // namespace bey
+} // namespace tnrp

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
+// Copyright (c) 2026 The SMS GC TNRP contributors.
 //
-// Beyblade VForce: Super Tournament Battle (GameCube, GBTE70) -- native
+// Beyblade VForce: Super Tournament Battle (GameCube) -- native
 // static-recompilation host.
 //
 // Architecture (TNRP method, see docs/PORTING.md):
@@ -36,24 +36,45 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <condition_variable>
 #include <deque>
 #include <dirent.h>
+#ifndef _WIN32
 #include <link.h>
-#include <dlfcn.h>
+#endif
+#include <functional>
+#ifndef _WIN32
+#include <ucontext.h>
+#endif
+#include <signal.h>
+#include <fcntl.h>
+#ifndef _WIN32
 #include <sched.h>
+#include <sys/file.h>
+#endif
 #include <map>
 #include <mutex>
 #include <string>
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
 #include "cpu_abi.h"
 #include "gc_ax.h"
 #include "gc_disc.h"
+#include "gc_lan.h"
+#include "os.h"
+#if defined(__ANDROID__)
+#include <android/dlext.h>
+#include <sys/sendfile.h>
+extern "C" void bey_android_renderer_loaded(const char* path);
+#endif
 #include "gx_abi.h"
 #include "hashi/gc_dev.h"
 
@@ -64,10 +85,16 @@ constexpr u64 kCpuHz = 486000000ull;          // Gekko clock
 constexpr u64 kVIFieldCycles = kCpuHz / 60;   // one video field
 constexpr u32 kLcBase = 0xE0000000u;           // Gekko locked L1 cache (LCEnable), 16 KiB scratchpad
 constexpr u32 kLcSize = 0x4000u;
+constexpr u32 kVmemBase = 0x7E000000u;         // Dolphin OS virtual-memory window (VMInit), 32 MiB
+constexpr u32 kVmemSize = 0x02000000u;
 constexpr u64 kMmioAccessCycles = 60;          // an uncached Flipper register access stalls the CPU this long
 constexpr u64 kTbRatio = 12;                  // timebase/decrementer tick = bus/4 = CPU/12 (40.5 MHz)
 constexpr u64 kViHalfLineCycles = kCpuHz * 1001ull / (60000ull * 525ull); // one VI half-line
 constexpr u32 kViHalfLinesPerFrame = 1050;
+// A token becomes visible this long after the slice that published it. The GPU reaches a token only after the
+// draws queued ahead of it, so it is never visible at once: Sagas's Gfx__EndFrame issues the new frame's token
+// and then waits for the PREVIOUS frame's token, which only works while the GPU is behind the CPU.
+constexpr u64 kTokenLagCycles = 100000;
 constexpr u64 kSliceCycles = 4096;            // dispatch budget cap: the core's loops leave 4096 cycles past it
 
 // A BEY_* diagnostic switch, read once per call site (these are checked in hot paths).
@@ -125,6 +152,12 @@ struct Options {
     int trace_dsp = 0;
     u64 status_every = 0; // print pc/PI state every N fields (0 = off)
     int trace_exi = 0;
+    std::string state_dir;  // save states (F5 / F7, the F1 menu); default <save-dir>/../states
+    std::string load_state; // start from this state (after the renderer is up)
+    // LAN play (gc_lan.h): host a game, or join one ("" with lan_join set: the first host of this game found)
+    bool lan_host = false, lan_join = false;
+    std::string lan_addr, lan_name;
+    int lan_port = 52370, lan_delay = 3;
 };
 
 Options parse_options(int argc, char** argv) {
@@ -156,6 +189,13 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--trace-dsp") o.trace_dsp = std::atoi(need("--trace-dsp").c_str());
         else if (a == "--status-every") o.status_every = std::strtoull(need("--status-every").c_str(), nullptr, 10);
         else if (a == "--trace-exi") o.trace_exi = std::atoi(need("--trace-exi").c_str());
+        else if (a == "--state-dir") o.state_dir = need("--state-dir");
+        else if (a == "--load-state") o.load_state = need("--load-state");
+        else if (a == "--lan-host") o.lan_host = true;
+        else if (a == "--lan-join") { o.lan_join = true; o.lan_addr = need("--lan-join"); if (o.lan_addr == "auto") o.lan_addr.clear(); }
+        else if (a == "--lan-port") o.lan_port = std::atoi(need("--lan-port").c_str());
+        else if (a == "--lan-name") o.lan_name = need("--lan-name");
+        else if (a == "--lan-delay") o.lan_delay = std::atoi(need("--lan-delay").c_str());
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "beyblade-gc --core MODULE.so --disc GAME.iso --eop LIBSAGAS.so [options]\n"
@@ -165,7 +205,7 @@ Options parse_options(int argc, char** argv) {
                 "  --idle ADDR:SDA   the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
                 "                    guest time moves to the next event while it would spin on an empty run queue\n"
                 "  --save-dir DIR    memory-card folder (default saves)\n"
-                "  --card-a FILE     slot A memory-card image (default <save-dir>/GBTE70-A.raw)\n"
+                "  --card-a FILE     slot A memory-card image (default <save-dir>/<GAMEID>-A.raw)\n"
                 "  --frames N        stop after N video fields\n"
                 "  --seconds N       stop after N wall seconds\n"
                 "  --uncapped        run as fast as possible (benchmarks)\n"
@@ -175,7 +215,14 @@ Options parse_options(int argc, char** argv) {
                 "  --trace-si N      log the first N serial (pad) transfers\n"
                 "  --trace-dsp N     log the first N DSP mailboxes\n"
                 "  --status-every N  print pc/interrupt state every N fields\n"
-                "  --trace-exi N     log the first N EXI transfers\n");
+                "  --trace-exi N     log the first N EXI transfers\n"
+                "  --state-dir DIR   save states (F5 saves, F7 loads the newest; default <save-dir>/../states)\n"
+                "  --load-state FILE start from a save state\n"
+                "  --lan-host        host a LAN game: wait for a player on the local network (player 1)\n"
+                "  --lan-join ADDR   join a LAN game at ADDR[:PORT], or auto: the first host of this game found (player 2)\n"
+                "  --lan-port N      the host's UDP port (default 52370; announcements go to N + 1)\n"
+                "  --lan-name NAME   this device's name, shown to the other player\n"
+                "  --lan-delay N     input delay in fields (host only, default 3)\n");
             std::exit(0);
         } else {
             die(std::string("unknown argument: ") + a);
@@ -205,12 +252,53 @@ struct SagasHostStats {
     unsigned long long field;
     int rec_segment;
 };
+// Netplay statistics for the renderer's Online page (sagas_gx_netplay_stats; the renderer's layout, gx_session.h).
+struct NpStats {
+    int active, is_host, delay_fields, peers;
+    double ping_ms, ping_p95_ms;
+    unsigned long long field, stalls, stall_ms, bytes_in, bytes_out;
+    char state[32];
+    char peer_name[32];
+    char message[96];
+    char path[8];
+    double relay_ms;
+    char code4[8];
+    int slot, slot_count;
+    char peer_names[4][32];
+    char peer_states[4][12];
+    double peer_ping_ms[4];
+    char relay_name[32];
+};
+// The head of the renderer's SagasControls (gx_session.h): the F1 menu's save / load requests. Only these leading
+// fields are used; the renderer owns the struct.
+struct SagasControlsHead {
+    volatile double speed;
+    volatile int paused;
+    volatile int save_request; // 1: save a state now
+    volatile int load_request; // 1: load load_path (empty: the newest)
+    char load_path[512];
+};
+// The GX register file as the renderer was last handed it (BP, CP, XF), kept from the typed stream so that a loaded
+// state can hand every register to the renderer again. ok[] marks the registers whose value is known.
+struct GxShadow {
+    u32 bp[256]{}, cp[256]{}, xf[0x1100]{};
+    u8 bp_ok[256]{}, cp_ok[256]{}, xf_ok[0x1100]{};
+    u32 bp_mask = 0xFFFFFFu; // BP 0xFE: the mask of the next BP write only
+};
+// BP registers whose write is an action, not state (the Direct GX producer's ngx_bp_action set): never replayed.
+inline bool bp_is_action(u32 r) {
+    return r == 0x44u || r == 0x45u || r == 0x46u || r == 0x47u || r == 0x48u || r == 0x52u || (r >= 0x60u && r <= 0x67u) ||
+           r == 0xFEu;
+}
 
 class EopSession {
   public:
     bool open(const std::string& lib_path, const uint8_t* ram, uint32_t ram_bytes,
               const std::string& output_dir) {
         lib_ = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#if defined(__ANDROID__)
+        if (lib_) bey_android_renderer_loaded(lib_path.c_str());   // android_main.cpp: the drawing surface's state so far
+#endif
         if (!lib_) {
             std::fprintf(stderr, "beyblade-gc: cannot load Eye of Providence (%s): %s\n",
                          lib_path.c_str(), dlerror());
@@ -228,9 +316,19 @@ class EopSession {
         // Optional: the performance overlay's numbers (FPS, speed, CPU share).
         metrics_ = reinterpret_cast<void (*)(void*, double, double, double)>(dlsym(lib_, "sagas_gx_graphics_metrics"));
         host_stats_ = reinterpret_cast<void (*)(void*, const SagasHostStats*)>(dlsym(lib_, "sagas_gx_host_stats"));
+        netplay_stats_ = reinterpret_cast<void (*)(void*, const NpStats*)>(dlsym(lib_, "sagas_gx_netplay_stats"));
         max_speed_ = reinterpret_cast<void (*)(void*, double)>(dlsym(lib_, "sagas_gx_graphics_max_speed"));
         audio_push_ = reinterpret_cast<void (*)(void*, int, const unsigned char*, unsigned, unsigned, unsigned, unsigned)>(
             dlsym(lib_, "sagas_gx_audio_push")); // may be absent in minimal builds; DTK then stays silent
+        efb_peek_z_ = reinterpret_cast<int (*)(void*, unsigned, unsigned, unsigned*)>(
+            dlsym(lib_, "sagas_gx_efb_peek_z")); // Eye of Providence 0.1.3 and later
+        // Save states: window hotkeys, the F1 menu's save / load requests, and the stream reset a load needs.
+        set_hotkey_ = reinterpret_cast<void (*)(void*, void (*)(void*, int, int), void*)>(
+            dlsym(lib_, "sagas_gx_graphics_set_hotkey"));
+        controls_ = reinterpret_cast<SagasControlsHead* (*)(void*)>(dlsym(lib_, "sagas_gx_graphics_controls"));
+        stream_reset_ = reinterpret_cast<void (*)(void*)>(dlsym(lib_, "sagas_gx_stream_reset"));
+        ram_ = ram;
+        ram_bytes_ = ram_bytes;
         gx_ = graphics_open_(ram, ram_bytes, output_dir.c_str(), "vulkan");
         if (!gx_) {
             std::fprintf(stderr, "beyblade-gc: Eye of Providence could not open a graphics session\n");
@@ -242,12 +340,12 @@ class EopSession {
         }
         // Direct GX: the renderer's typed GX stream (no FIFO bytes path).
         {
-            using GetGxApi = const bey::NimbusGxApi* (*)(uint32_t);
+            using GetGxApi = const tnrp::NimbusGxApi* (*)(uint32_t);
             GetGxApi get_api = reinterpret_cast<GetGxApi>(dlsym(lib_, "nimbus_gx_api"));
-            gxapi_ = get_api ? get_api(bey::kGxApiVersion) : nullptr;
-            if (!gxapi_ || gxapi_->version != bey::kGxApiVersion || gxapi_->size < sizeof(bey::NimbusGxApi)) {
+            gxapi_ = get_api ? get_api(tnrp::kGxApiVersion) : nullptr;
+            if (!gxapi_ || gxapi_->version != tnrp::kGxApiVersion || gxapi_->size < sizeof(tnrp::NimbusGxApi)) {
                 std::fprintf(stderr, "beyblade-gc: Eye of Providence does not serve the Direct GX typed API v%u "
-                                     "(this port has no FIFO path)\n", bey::kGxApiVersion);
+                                     "(this port has no FIFO path)\n", tnrp::kGxApiVersion);
                 return false;
             }
             stream_ = gxapi_->attach(gx_);
@@ -271,8 +369,8 @@ class EopSession {
         }
         return true;
     }
-    const bey::NimbusGxApi* gx_api() const { return gxapi_; }
-    bey::NimbusGxStream* gx_stream() const { return stream_; }
+    const tnrp::NimbusGxApi* gx_api() const { return gxapi_; }
+    tnrp::NimbusGxStream* gx_stream() const { return stream_; }
     void publish() {
         // Only when records were added since the last batch.
         if (gxapi_ && stream_ && stream_->cmd != stream_->cmd_begin) gxapi_->publish(stream_);
@@ -304,13 +402,68 @@ class EopSession {
     void host_stats(const SagasHostStats& st) {
         if (host_stats_) host_stats_(gx_, &st);
     }
+    void netplay_stats(const NpStats& st) {
+        if (netplay_stats_) netplay_stats_(gx_, &st);
+    }
     void max_speed(double speed) {
         if (max_speed_) max_speed_(gx_, speed);
     }
+    // GXPeekZ: the renderer's latest depth snapshot at EFB (x, y); false when it has none.
+    bool efb_peek_z(unsigned x, unsigned y, unsigned& z) { return efb_peek_z_ && gx_ && efb_peek_z_(gx_, x, y, &z) != 0; }
+
+    // ---- save states
+    GxShadow shadow; // kept by the stream tap, on the CPU thread
+    bool can_load_states() const { return stream_reset_ && gxapi_ && stream_; }
+    void set_hotkey(void (*cb)(void*, int, int), void* user) {
+        if (set_hotkey_ && gx_) set_hotkey_(gx_, cb, user);
+    }
+    SagasControlsHead* controls() { return controls_ && gx_ ? controls_(gx_) : nullptr; }
+    // After a load: the renderer drops its stream state, then gets every register the loaded shadow knows (CP, XF,
+    // then BP; BP actions never) as ordinary records in one batch. The tap sees them, so the shadow stays exact.
+    void reload_registers() {
+        sync();
+        stream_reset_(gx_);
+        gxapi_->invalidate(stream_);
+        const GxShadow sh = shadow;
+        for (u32 r = 0; r < 256; ++r)
+            if (sh.cp_ok[r]) {
+                tnrp::NimbusGxCmd* c = put(tnrp::kGxCp, 6u, 0u);
+                c->a = r;
+                c->b = sh.cp[r];
+            }
+        for (u32 a = 0; a < 0x1100u;) {
+            if (!sh.xf_ok[a]) { ++a; continue; }
+            u32 n = 0;
+            while (n < 16u && a + n < 0x1100u && sh.xf_ok[a + n]) ++n;
+            tnrp::NimbusGxCmd* c = put(tnrp::kGxXf, 5u + 4u * n, n);
+            c->a = a;
+            c->d = n;
+            std::memcpy(stream_->pay, &sh.xf[a], 4u * n);
+            stream_->pay += n;
+            a += n;
+        }
+        for (u32 r = 0; r < 256; ++r)
+            if (sh.bp_ok[r] && !bp_is_action(r)) {
+                tnrp::NimbusGxCmd* c = put(tnrp::kGxBp, 5u, 0u);
+                c->a = r;
+                c->b = sh.bp[r] & 0xFFFFFFu;
+            }
+        publish();
+    }
     void gx_draw(uint32_t op, uint32_t count, const uint8_t* verts, uint32_t bytes) {
-        if (stream_) bey::host_gx_put_draw(stream_, op, count, verts, bytes);
+        if (stream_) tnrp::host_gx_put_draw(stream_, op, count, verts, bytes);
     }
     void audio(int channel, const uint8_t* be_rl, unsigned frames, unsigned rate, unsigned vol_l, unsigned vol_r) {
+        // Diagnostics: BEY_AUDIO_DUMP=FILE appends each pushed block as a 12-byte header (channel, rate, frames;
+        // little-endian u32) and the frames as given (big-endian s16, right then left).
+        if (const char* dump = BENV("BEY_AUDIO_DUMP")) {
+            static FILE* f = std::fopen(dump, "wb");
+            if (f) {
+                const uint32_t h[3] = {uint32_t(channel), rate, frames};
+                std::fwrite(h, sizeof h, 1, f);
+                std::fwrite(be_rl, 4, frames, f);
+            }
+        }
         if (audio_push_)
             audio_push_(gx_, channel, be_rl, frames, rate, vol_l, vol_r);
     }
@@ -329,7 +482,7 @@ class EopSession {
 
     // Drained on the CPU thread: draw-done count and executed tokens.
     std::atomic<uint32_t> finish_done{0};
-    struct Token { uint32_t value; bool irq; };
+    struct Token { uint32_t value; bool irq; uint64_t at = ~0ull; }; // at: emulated time det_sync first saw it
     // Draw-done / token requests the host published (counted by the stream
     // tap on the CPU thread, in stream order) against what the renderer has
     // executed (its callbacks only count). Deterministic GPU sync (from the
@@ -389,14 +542,76 @@ class EopSession {
     std::condition_variable sync_cv_;
     std::mutex token_mu_;
     std::vector<Token> tokens_;
-    static void tap_cb(void* user, uint64_t, const bey::NimbusGxCmd* cmds, uint32_t ncmds, const uint32_t*, uint32_t) {
+    // Append one record to the typed stream (the layout of EoP's ngx__put).
+    tnrp::NimbusGxCmd* put(uint16_t type, uint32_t size, uint32_t words) {
+        tnrp::NimbusGxStream* s = stream_;
+        if (s->cmd == s->cmd_end || uint64_t(s->pay_end - s->pay) < words) s->need(s, words);
+        tnrp::NimbusGxCmd* c = s->cmd++;
+        c->type = type;
+        c->flags = 0;
+        c->fifo_delta = s->delta + size;
+        c->e = uint64_t(s->pay - s->pay_begin);
+        s->delta = 0;
+        s->fifo_pos += size;
+        s->records++;
+        return c;
+    }
+    // The register file shadow, from each record as the renderer receives it.
+    void shadow_record(const tnrp::NimbusGxCmd& c, const uint32_t* words) {
+        GxShadow& sh = shadow;
+        switch (c.type) {
+        case tnrp::kGxBp: {
+            const u32 r = c.a & 0xFFu, v = c.b & 0xFFFFFFu;
+            if (r == 0xFEu) { sh.bp_mask = v; break; }
+            if (sh.bp_mask == 0xFFFFFFu) {
+                sh.bp[r] = v;
+                sh.bp_ok[r] = 1;
+            } else if (sh.bp_ok[r]) {
+                sh.bp[r] = (sh.bp[r] & ~sh.bp_mask) | (v & sh.bp_mask);
+            }
+            sh.bp_mask = 0xFFFFFFu;
+            break;
+        }
+        case tnrp::kGxCp:
+            sh.cp[c.a & 0xFFu] = c.b;
+            sh.cp_ok[c.a & 0xFFu] = 1;
+            break;
+        case tnrp::kGxXf:
+            for (u32 k = 0; k < c.d; ++k)
+                if (c.a + k < 0x1100u) {
+                    sh.xf[c.a + k] = words[c.e + k];
+                    sh.xf_ok[c.a + k] = 1;
+                }
+            break;
+        case tnrp::kGxXfIndexed: {
+            // XF load from a CP array (12..15 = A..D): index << 16 | (words - 1) << 12 | XF address.
+            const u32 arr = 12u + ((c.a >> 3) & 3u), w = c.b;
+            const u32 idx = w >> 16, n = ((w >> 12) & 0xFu) + 1u, addr = w & 0xFFFu;
+            const bool known = sh.cp_ok[0xA0u + arr] && sh.cp_ok[0xB0u + arr] && ram_;
+            const u32 src = (sh.cp[0xA0u + arr] & 0x01FFFFFFu) + idx * (sh.cp[0xB0u + arr] & 0xFFu);
+            for (u32 k = 0; k < n && addr + k < 0x1100u; ++k) {
+                const u32 off = src + 4u * k;
+                if (known && off + 4u <= ram_bytes_) {
+                    sh.xf[addr + k] = rd32be(ram_ + off);
+                    sh.xf_ok[addr + k] = 1;
+                } else {
+                    sh.xf_ok[addr + k] = 0;
+                }
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+    static void tap_cb(void* user, uint64_t, const tnrp::NimbusGxCmd* cmds, uint32_t ncmds, const uint32_t* words, uint32_t) {
         EopSession* e = static_cast<EopSession*>(user);
         for (uint32_t i = 0; i < ncmds; ++i) {
+            e->shadow_record(cmds[i], words);
             switch (cmds[i].type) {
-            case bey::kGxFifoBytes: ++e->tap_fifo_records; e->tap_fifo_bytes += cmds[i].a; break;
-            case bey::kGxDraw: ++e->tap_draw_records; break;
-            case bey::kGxXf: case bey::kGxXfIndexed: ++e->tap_xf_records; break;
-            case bey::kGxBp:
+            case tnrp::kGxFifoBytes: ++e->tap_fifo_records; e->tap_fifo_bytes += cmds[i].a; break;
+            case tnrp::kGxDraw: ++e->tap_draw_records; break;
+            case tnrp::kGxXf: case tnrp::kGxXfIndexed: ++e->tap_xf_records; break;
+            case tnrp::kGxBp:
                 ++e->tap_bp_records;
                 if (cmds[i].a == 0x4A) e->copy_src_wh = cmds[i].b;
                 if (cmds[i].a == 0x4B) e->copy_dest = (cmds[i].b & 0xFFFFFFu) << 5;
@@ -407,15 +622,15 @@ class EopSession {
                     e->host_tokens.push_back({cmds[i].b & 0xFFFFu, cmds[i].a == 0x48});
                 }
                 break;
-            case bey::kGxCp: ++e->tap_cp_records; break;
+            case tnrp::kGxCp: ++e->tap_cp_records; break;
             default: ++e->tap_other_records; break;
             }
         }
     }
     void* lib_ = nullptr;
     void* gx_ = nullptr;
-    const bey::NimbusGxApi* gxapi_ = nullptr;
-    bey::NimbusGxStream* stream_ = nullptr;
+    const tnrp::NimbusGxApi* gxapi_ = nullptr;
+    tnrp::NimbusGxStream* stream_ = nullptr;
     void* (*graphics_open_)(const void*, unsigned, const char*, const char*) = nullptr;
     int (*loading_wait_)(void*) = nullptr;
     int (*closed_)(void*) = nullptr;
@@ -427,8 +642,15 @@ class EopSession {
     void (*frame_count_)(void*, unsigned long long) = nullptr;
     void (*metrics_)(void*, double, double, double) = nullptr;
     void (*host_stats_)(void*, const SagasHostStats*) = nullptr;
+    void (*netplay_stats_)(void*, const NpStats*) = nullptr;
     void (*max_speed_)(void*, double) = nullptr;
     void (*audio_push_)(void*, int, const unsigned char*, unsigned, unsigned, unsigned, unsigned) = nullptr;
+    int (*efb_peek_z_)(void*, unsigned, unsigned, unsigned*) = nullptr;
+    void (*set_hotkey_)(void*, void (*)(void*, int, int), void*) = nullptr;
+    SagasControlsHead* (*controls_)(void*) = nullptr;
+    void (*stream_reset_)(void*) = nullptr;
+    const uint8_t* ram_ = nullptr;
+    uint32_t ram_bytes_ = 0;
 };
 
 // ------------------------------------------------------------- machine
@@ -472,6 +694,7 @@ struct Core {
     uint32_t* tail_thread = nullptr;
     NgxSlot* scopes = nullptr;
     void (*spill)() = nullptr;       // nimbus_gx_spill: pending whole commands of a scope leave as records
+    int* gp_direct = nullptr;        // sagas_gp_direct: 1 while the CP link is on, 0 while a display list records
 };
 constexpr unsigned kNgxScopeSlots = 16;
 // A symbol of one core: an image inside a shared module has its prefix on every symbol it defines.
@@ -480,7 +703,7 @@ constexpr u32 kGpBufBytes = 4096;
 
 struct Machine {
     Options opt;
-    bey::Disc disc;
+    tnrp::Disc disc;
     void* core_lib = nullptr;
     const NimbusModule* module = nullptr;
     std::vector<Core> cores;      // [0] = main executable
@@ -515,7 +738,7 @@ struct Machine {
     u32 pi_cause = 0;
     u32 pi_mask = 0;
     static constexpr u32 PI_DI = 0x0004, PI_SI = 0x0008, PI_EXI = 0x0010, PI_AI = 0x0020;
-    static constexpr u32 PI_DSP = 0x0040, PI_VI = 0x0100, PI_GP_TOKEN = 0x0200, PI_GP_FINISH = 0x0400;
+    static constexpr u32 PI_DSP = 0x0040, PI_VI = 0x0100, PI_GP_TOKEN = 0x0200, PI_GP_FINISH = 0x0400, PI_CP = 0x0800;
     void pi_set(u32 bit, bool on) {
         if (on) pi_cause |= bit;
         else pi_cause &= ~bit;
@@ -537,7 +760,22 @@ struct Machine {
     std::vector<u8> gp_acc;        // an open draw's bytes that outgrew the core buffer, in order
     u64 lift_draws = 0, lift_spills = 0;
     u32 cp_base = 0, cp_end = 0, cp_wptr = 0, cp_rptr = 0;
+    // The FIFO write pointer moves with the typed stream: cp_wptr was the pointer at stream position cp_pos0
+    // (the stream's FIFO-equivalent bytes, NimbusGxStream::fifo_pos), set whenever the game writes it.
+    u64 cp_pos0 = 0;
+    // CP breakpoint (GXEnableBreakPt): the GP stops reading at a FIFO address. It is mapped to a stream position
+    // by its distance behind the write pointer; the GP here is reached at once, so the breakpoint is reached as
+    // soon as the stream has passed that position (CP status bit 4, and the CP interrupt when CP_CTRL enables it).
+    bool bp_active = false;
+    u64 bp_offset = 0;
     bool cp_active = false;
+    // Display-list recording (GXBeginDisplayList): the CP link is off (CP_CTRL bit 4) and the CPU FIFO (PI)
+    // points at the list's buffer, so the gather-pipe bytes go into guest RAM at the PI write pointer, as on the
+    // console. The PI FIFO is kept apart from the CP's: while linked both describe
+    // the same FIFO and the CP's model answers; while recording the PI's does.
+    bool gp_linked = true;
+    u32 pi_base = 0, pi_end = 0, pi_wptr = 0, pi_burst = 0;
+    u64 dl_bytes = 0, dl_lists = 0;
     u16 pe_token = 0;
     u16 pe_ctrl = 0;              // PE 0x0A: b0/b1 token/finish int enable, b2/b3 token/finish int status
     u32 pe_finish_seen = 0;      // renderer draw-done reports already taken
@@ -545,7 +783,12 @@ struct Machine {
     // renderer reports, at whatever emulated point that happens to be).
     bool det_sync = !(BENV("BEY_DET_SYNC") && !std::strcmp(BENV("BEY_DET_SYNC"), "0"));
     u32 det_fin_raised = 0;      // draw-done requests already raised to the game
+    // A draw-done reached in the same slice as a token waits until the game has acknowledged the token: the token
+    // handler writes PE 0x0A back as it read it, and a finish status raised beside it would be cleared unseen.
+    bool fin_after_token = false;
     double gpu_wait_s = 0;       // wall seconds the CPU thread waited for the renderer
+    u64 efb_peeks = 0, efb_pokes = 0; // CPU reads / writes of the EFB window (0xC8000000) answered 0 / ignored
+    u64 efb_peeks_served = 0;         // depth peeks answered from the renderer's snapshot
 
     // DEC timer (SPR 22).
     bool dec_armed = false;
@@ -554,6 +797,8 @@ struct Machine {
     u64 tb_base = 0;               // timebase at guest cycle 0 (OSTime of power-on)
     u64 slice_extra = 0;           // cycles the current dispatch spent stalled on device registers
     std::array<u8, kLcSize> lc{};  // locked-cache contents
+    std::vector<u8> vmem_owned;    // backing store for portable (no-fastmem) cores' 32 MiB VMEM window
+    u8* vmem = nullptr;            // 32 MiB VMEM window (fastmem view or vmem_owned)
     u32 spr_store[1024]{}; // SPRG/BAT/HID0/... backing store for host SPRs
 
     // SI pads.
@@ -568,6 +813,11 @@ struct Machine {
         std::atomic<bool> connected{false};
     };
     LivePad live[4];
+    // LAN play: the session, and each field's pads for ports 1 and 2 (latched at the field's start, the same on
+    // both devices). While it runs these replace the window's pads.
+    bey::Lan* lan = nullptr;
+    bool lan_on = false;
+    PadState lan_pads[2];
     u32 si_comcsr = 0; // full 32-bit COMCSR
     u32 si_poll_reg = 0;
     u32 si_sr = 0;
@@ -601,12 +851,31 @@ struct Machine {
     std::deque<u32> dsp_mail;
     u32 dsp_last_mail = 0;
     u16 dspcr = 0;
-    int ucode = 0; // 0 none, 1 ROM, 2 INIT, 3 AX
+    int ucode = 0; // 0 none, 1 ROM, 2 INIT, 3 AX, 4 JAudio (Nintendo EAD's microcode)
     u32 rom_param = 0;
     u32 rom_ucode_addr = 0, rom_ucode_len = 0;
     int ax_state = 0;
     u32 ax_words = 0;   // command-list length from the BABExxxx announcement
-    bey::AxFrame ax;    // the AX microcode's frame work, done by the host
+    tnrp::AxFrame ax;    // the AX microcode's frame work, done by the host
+    // JAudio microcode (protocol: docs/STATUS.md, from the CC0 decompilation's
+    // dsptask.c / dspproc.c / osdsp_task.c / JASAudioThread.cpp / JASDSPBuf.cpp).
+    struct JAudio {
+        u32 need = 0;                 // words still owed to the command being received (0: next mail is a count)
+        bool halt_cmd = false;        // the command came with count 0: "release halt" (two map words)
+        std::vector<u32> cmd;
+        u32 voices = 0, voice_buf = 0, render_tables = 0, adpcm_filters = 0, fx_buf = 0; // 0x81 setup
+        u32 sub_frames = 0, sub_frame = 0, mixer_level = 0, out_left = 0, out_right = 0; // 0x82 sync frame
+        bool frame = false;           // a sync frame is being rendered
+        u64 commands = 0, sub_frames_done = 0, voices_ended = 0, voices_stopped = 0;
+        struct Dec {                  // host decoder state of one voice (from playStart)
+            u32 pos = 0;              // next source sample
+            s16 yn1 = 0, yn2 = 0;     // ADPCM history
+            s16 blk[16] = {};         // the decoded AFC block
+            u32 blk_index = 0;
+            bool blk_valid = false, loop_restart = false, ended = false;
+        };
+        Dec dec[64];
+    } jaudio;
     u32 aid_play = 0, aid_play_len = 0; // AI-DMA buffer being played
     u32 ar_mm = 0, ar_ar = 0, ar_cnt = 0;
     u16 ar_info = 0, ar_mode = 1, ar_refresh = 0;
@@ -962,7 +1231,222 @@ void dsp_set_ucode(Machine& m, int u) {
     if (u == 1) dsp_push(m, 0x8071FEEDu, false);      // DSP ROM hello
     else if (u == 2) dsp_push(m, 0x80544348u, false); // INIT hello ("DSCH")
     else if (u == 3) dsp_push(m, 0xDCD10000u, true);  // AX microcode started: DSP_INIT
+    else if (u == 4) {                                 // JAudio started: DSP_INIT, then the mail its
+        m.jaudio = {};                                 // init callback (DspHandShake) waits for and drops
+        dsp_push(m, 0xDCD10000u, true);
+        dsp_push(m, 0xF3550000u, false);
+    }
 }
+// One JAudio sub-frame (80 samples), as the game's own DSP program does it
+// (docs/JAUDIO-DSP.md, read from jdsp[] with gcdsptool): every enabled voice is
+// decoded from ARAM (AFC ADPCM or PCM), resampled by its 4.12 pitch through the
+// 4-tap filter table the setup command handed over, and added into the DSP's
+// buses through its six sends or its auto-mixer, with the volume ramps; the
+// buses are folded to stereo (surround matrix), scaled by the mixer level and
+// written as 80 samples per channel into the sync frame's output buffers. Voice
+// state the program keeps in the voice record is kept there (position, phase,
+// resampler history, send volumes, done). Not yet: the effects lines (reverb)
+// and the oscillator sources (silent); send delays.
+namespace jaudio {
+constexpr u32 kSub = 80;
+s16 sat16(s32 v) { return s16(std::clamp(v, -32768, 32767)); }
+u16 r16(const u8* p) { return rd16be(p); }
+s16 rs16(const u8* p) { return s16(rd16be(p)); }
+// Bus storage: DSP data-memory word addresses 0x0900..0x0FFF.
+struct Buses {
+    s32 w[0x700] = {};
+    s32* at(u32 addr) { return (addr >= 0x900 && addr + kSub <= 0x1000) ? w + (addr - 0x900) : nullptr; }
+};
+} // namespace jaudio
+
+// Decode n source samples of voice v into out, from its ARAM data, keeping the
+// host decoder state; past the end of a non-looping sample: zeros, and done.
+void jaudio_fetch(Machine& m, u32 i, u8* v, s16* out, u32 n) {
+    Machine::JAudio::Dec& d = m.jaudio.dec[i];
+    const u16 src = jaudio::r16(v + 0x100);
+    const u32 base = rd32be(v + 0x118);
+    const u32 end = rd32be(v + 0x114), loop = rd32be(v + 0x110);
+    const bool looping = jaudio::r16(v + 0x102) != 0;
+    const u8* aram = m.aram.data();
+    const u32 aram_mask = u32(m.aram.size()) - 1;
+    auto aram8 = [&](u32 a) { return aram[a & aram_mask]; };
+    const u32 blk_bytes = src == 9 ? 9 : 5; // AFC high / low quality: 16 samples a block
+    auto decode_block = [&](u32 block) {
+        const u32 a = base + block * blk_bytes;
+        const u8 hdr = aram8(a);
+        const u32 scale = hdr >> 4, ci = hdr & 15;
+        const u8* f = m.ram + (m.jaudio.adpcm_filters & 0x01FFFFFFu) + ci * 4;
+        const s32 c0 = s16(rd16be(f)), c1 = s16(rd16be(f + 2));
+        for (u32 k = 0; k < 16; ++k) {
+            s32 nib;
+            if (blk_bytes == 9) {
+                const u8 b = aram8(a + 1 + k / 2);
+                nib = (k & 1) ? (b & 15) : (b >> 4);
+                if (nib & 8) nib -= 16;
+                nib <<= scale;
+            } else { // low quality: 2-bit samples
+                const u8 b = aram8(a + 1 + k / 4);
+                nib = (b >> (6 - 2 * (k & 3))) & 3;
+                if (nib & 2) nib -= 4;
+                nib <<= scale + 2;
+            }
+            const s32 s = jaudio::sat16(nib + ((c0 * d.yn1 + c1 * d.yn2) >> 11));
+            d.yn2 = d.yn1;
+            d.yn1 = s16(s);
+            d.blk[k] = s16(s);
+        }
+        d.blk_index = block;
+        d.blk_valid = true;
+    };
+    for (u32 k = 0; k < n; ++k) {
+        if (d.pos >= end) {
+            if (looping && end > loop) {
+                d.pos = loop;
+                d.yn1 = jaudio::rs16(v + 0x104);
+                d.yn2 = jaudio::rs16(v + 0x106);
+                d.blk_valid = false;
+                d.loop_restart = true;
+            } else {
+                for (; k < n; ++k) out[k] = 0;
+                d.ended = true;
+                return;
+            }
+        }
+        s16 s = 0;
+        switch (src) {
+        case 9: case 5: {
+            const u32 block = d.pos / 16;
+            if (!d.blk_valid || d.blk_index != block) {
+                d.loop_restart = false;
+                decode_block(block);
+            }
+            s = d.blk[d.pos % 16];
+            break;
+        }
+        case 0x10: s = s16((u16(aram8(base + 2 * d.pos)) << 8) | aram8(base + 2 * d.pos + 1)); break;
+        case 8: s = s16(u16(aram8(base + d.pos)) << 8); break;
+        default: s = 0; break;
+        }
+        out[k] = s;
+        ++d.pos;
+    }
+}
+
+void jaudio_voices(Machine& m, u64 map) {
+    using namespace jaudio;
+    Machine::JAudio& j = m.jaudio;
+    if (j.sub_frame >= j.sub_frames) return;
+    Buses b;
+    const u32 base = j.voice_buf & 0x01FFFFFFu;
+    const u8* rt = m.ram + (j.render_tables & 0x01FFFFFFu); // 4-tap sets (words 0..255), pan law (words 0x200..)
+    if (u64(j.render_tables & 0x01FFFFFFu) + 0x500 > kRamSize) m.loud_stop("JAudio: render tables outside RAM", j.render_tables);
+    auto pan_t = [&](u32 k) { return s32(s16(rd16be(rt + 2 * (0x200 + (k & 0x7F))))); };
+    for (u32 i = 0; i < j.voices && i < 64; ++i) {
+        if (!((map >> (63 - i)) & 1)) continue;
+        if (u64(base) + (i + 1) * 0x180u > kRamSize) m.loud_stop("JAudio: voice buffer outside RAM", j.voice_buf);
+        u8* v = m.ram + base + i * 0x180u;
+        if (!r16(v + 0x000) || r16(v + 0x002)) continue; // not enabled, or done
+        Machine::JAudio::Dec& d = j.dec[i];
+        if (r16(v + 0x008)) { // resetRequested: playStart
+            d = {};
+            wr16be(v + 0x008, 0);
+        }
+        const bool automix = r16(v + 0x058) != 0;
+        const bool stop = r16(v + 0x10A) != 0;
+        const u16 src = r16(v + 0x100);
+        // 1. source samples + 4.12 resampling into 80 samples
+        s16 smp[kSub] = {};
+        const bool sampled = src == 5 || src == 9 || src == 8 || src == 0x10;
+        if (sampled) {
+            const u32 pitch = r16(v + 0x004);
+            const u32 frac16 = u32(r16(v + 0x060)) << 4;
+            const u32 step = pitch << 4; // 16.16
+            const u32 total = frac16 + step * kSub;
+            const u32 adv = total >> 16;
+            std::vector<s16> buf(4 + adv + 4, 0);
+            for (u32 k = 0; k < 4; ++k) buf[k] = rs16(v + 0x078 + 2 * k);
+            jaudio_fetch(m, i, v, buf.data() + 4, adv);
+            u32 p = frac16;
+            if (pitch >= 4 * 4096) {
+                for (u32 k = 0; k < kSub; ++k, p += step) smp[k] = buf[4 + std::min<u32>(p >> 16, adv ? adv - 1 : 0)];
+            } else {
+                for (u32 k = 0; k < kSub; ++k, p += step) {
+                    const u32 idx = p >> 16, set = ((p >> 8) & 0xFC);
+                    s64 acc = 0;
+                    for (u32 t = 0; t < 4; ++t) acc += s64(buf[idx + t]) * s16(rd16be(rt + 2 * (set + t)));
+                    smp[k] = sat16(s32(acc >> 15));
+                }
+            }
+            wr16be(v + 0x060, u16((total >> 4) & 0xFFF));
+            for (u32 k = 0; k < 4; ++k) wr16be(v + 0x078 + 2 * k, u16(buf[adv + k]));
+            wr16be(v + 0x066, u16(smp[kSub - 1]));
+            wr32be(v + 0x068, d.pos);
+        }
+        // 2. into the buses
+        auto add = [&](u32 bus, s32 vol, s32 step_) {
+            s32* dst = b.at(bus);
+            if (!dst || (vol == 0 && step_ == 0)) return;
+            for (u32 k = 0; k < kSub; ++k) {
+                if (k == 64) vol += step_;
+                // the product goes into the high word of a 40-bit accumulator with the
+                // multiplier's x2 mode off (M0): sample * volume >> 16
+                dst[k] = sat16(dst[k] + s32((s64(smp[k]) * vol) >> 16));
+            }
+        };
+        if (automix) {
+            s32 cur = s16(r16(v + 0x054)), tgt = s16(r16(v + 0x056));
+            if (stop) {
+                tgt = cur >> 1;
+                wr16be(v + 0x056, u16(tgt));
+                if (tgt == 0) { wr16be(v + 0x002, 1); ++j.voices_stopped; }
+            }
+            const u32 pd = r16(v + 0x050), pan = (pd >> 8) & 0x7F, dol = pd & 0x7F;
+            const s32 g[4] = {(pan_t(127 - pan) * pan_t(127 - dol)) >> 16, (pan_t(pan) * pan_t(127 - dol)) >> 16,
+                              (pan_t(127 - pan) * pan_t(dol)) >> 16, (pan_t(pan) * pan_t(dol)) >> 16};
+            static const u32 bus[4] = {0x0D00, 0x0D60, 0x0F40, 0x0CA0};
+            if (sampled || src == 6)
+                for (u32 k = 0; k < 4; ++k) add(bus[k], (g[k] * cur) >> 16, ((g[k] * (tgt - cur)) >> 16) >> 5);
+            wr16be(v + 0x054, u16(tgt));
+        } else {
+            u32 any = 0;
+            for (u32 k = 0; k < 6; ++k) {
+                u8* s = v + 0x010 + 8 * k;
+                s32 cur = s16(r16(s + 4));
+                const s32 tgt = s16(r16(s + 2));
+                if (stop) {
+                    cur >>= 1;
+                    wr16be(s + 4, u16(cur));
+                    any |= u32(cur);
+                    continue;
+                }
+                const s32 st = (tgt - cur) >> 5;
+                if (sampled || src == 6) add(r16(s), cur, st);
+                wr16be(s + 4, u16(cur + st));
+            }
+            if (stop && !any) { wr16be(v + 0x002, 1); ++j.voices_stopped; }
+        }
+        if (sampled && d.ended && !stop) {
+            wr16be(v + 0x00A, 1); // endReached
+            wr16be(v + 0x002, 1); // done
+            ++j.voices_ended;
+        }
+    }
+    // 3. fold to stereo (surround matrix), mixer level, 80 samples per channel out
+    s32* fl = b.at(0x0D00); s32* fr = b.at(0x0D60);
+    const s32* rl = b.at(0x0F40); const s32* rr = b.at(0x0CA0); const s32* ce = b.at(0x09A0); const s32* ax = b.at(0x0FA0);
+    const s32 level = s32(j.mixer_level);
+    u8* outl = m.ram_ptr(j.out_left + 2 * kSub * j.sub_frame, 2 * kSub);
+    u8* outr = m.ram_ptr(j.out_right + 2 * kSub * j.sub_frame, 2 * kSub);
+    if (!outl || !outr) m.loud_stop("JAudio: output buffer outside RAM", j.out_left);
+    for (u32 k = 0; k < kSub; ++k) {
+        const s32 c = (ce[k] * 0x5A82) >> 15;
+        const s32 l = sat16(fl[k] + rl[k] + ((rr[k] * -0x47E0) >> 15) + c);
+        const s32 r = sat16(fr[k] + rr[k] + ((rl[k] * -0x47E0) >> 15) + c - ax[k]);
+        wr16be(outl + 2 * k, u16(sat16((l * level) >> 12)));
+        wr16be(outr + 2 * k, u16(sat16((r * level) >> 12)));
+    }
+}
+
 void dsp_mail_from_cpu(Machine& m, u32 mail) {
     if (m.dsp_trace_left > 0) {
         --m.dsp_trace_left;
@@ -979,7 +1463,29 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
             if (m.rom_param == 0x80F3A002u) m.rom_ucode_len = mail & 0xFFFF;
             if (m.rom_param == 0x80F3D001u) {
                 m.rom_param = 0;
-                dsp_set_ucode(m, 3); // switch to the uploaded AX microcode
+                // The uploaded microcode, by its fingerprint: only the ones whose
+                // command protocol the host has been checked against. JAudio (Super
+                // Mario Sunshine's jdsp[], 7,392 bytes); AX as Yu-Gi-Oh! The Falsebound
+                // Kingdom uploads it (0x1F20 bytes), as Harvest Moon: A Wonderful
+                // Life does (0x19E0 bytes) and as Power Rangers: Dino Thunder does (0x1EC0 bytes, AX
+                // library of Dec 2 2003) and as Battalion Wars does (0x1F00 bytes, AX library of
+                // Apr 5 2004; its parameter blocks checked there from dumps) (their command lists go through the same
+                // frame, which stops loudly on any command it does not know, and a
+                // voice that turns on the newer low-pass block stops it too).
+                // Anything else is a loud stop that names its fingerprint, never AX
+                // by default.
+                u64 h = 0xcbf29ce484222325ull;
+                const u32 a = m.rom_ucode_addr & 0x01FFFFFFu, n = m.rom_ucode_len;
+                if (u64(a) + n <= kRamSize)
+                    for (u32 i = 0; i < n; ++i) h = (h ^ m.ram[a + i]) * 0x100000001b3ull;
+                const bool jaudio = n == 0x1CE0 && h == 0x598CD1528550A1E3ull;
+                const bool ax = (n == 0x1F20 && h == 0x78B0D72937588197ull) || (n == 0x19E0 && h == 0x22F550C4A656EDE8ull) ||
+                                (n == 0x1EC0 && h == 0xDF45D3DC67675988ull) ||
+                                (n == 0x1F00 && h == 0x7708BDFA41638A48ull);  // AX library Apr 5 2004 (checked in Battalion Wars)
+                std::fprintf(stderr, "beyblade-gc: DSP microcode %08x+%x fnv %016llx: %s\n", a, n, (unsigned long long)h,
+                             jaudio ? "JAudio" : ax ? "AX" : "unrecognised");
+                if (!jaudio && !ax) m.loud_stop("unrecognised DSP microcode (its fnv above): no handler", n);
+                dsp_set_ucode(m, jaudio ? 4 : 3);
                 return;
             }
             m.rom_param = 0;
@@ -1008,6 +1514,57 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
             else if (mail == 0xCDD10002u) dsp_set_ucode(m, 1); // MAIL_RESET via ROM
             break;
         }
+    }
+    else if (m.ucode == 4) { // JAudio: a command is a word count (0 = two words, "release halt"), then the words
+        Machine::JAudio& j = m.jaudio;
+        if (j.need == 0 && (mail & 0xFFFF0000u) == 0xCDD10000u) {
+            // __DSPHandler's answers to DSP_FRAME_END / YIELD / DONE: CONTINUE
+            // (0xCDD10003) goes on; NEW_UCODE (0xCDD10001) would switch tasks.
+            if (mail != 0xCDD10003u) m.loud_stop("JAudio: task switch requested (not implemented)", mail);
+            return;
+        }
+        if (j.need == 0) {
+            if (mail > 64) m.loud_stop("JAudio: command word count out of range", mail);
+            j.halt_cmd = mail == 0;
+            j.need = mail ? mail : 2;
+            j.cmd.clear();
+            return;
+        }
+        j.cmd.push_back(mail);
+        if (--j.need) return;
+        ++j.commands;
+        // DSP to CPU: DSP_SYNC with the interrupt, then the JAudio mail the
+        // request callback (syncDSP / DspFinishWork) reads.
+        auto reply = [&](u32 jmail, u64 delay) { m.schedule(EV_DSP_MAIL, m.now + delay, jmail); };
+        if (j.halt_cmd) { // release halt: render the next sub-frame of the sync frame
+            if (!j.frame) return; // before the first sync frame (the audio thread not yet up)
+            jaudio_voices(m, (u64(j.cmd[0]) << 32) | j.cmd[1]); // the enable map: voice 0 in bit 63
+            reply(0xF355FF00u | (j.sub_frame & 0xFFu), 20000); // the microcode mails 0xFF00 | sub-frame index
+            ++j.sub_frame;
+            ++j.sub_frames_done;
+            if (j.sub_frame >= j.sub_frames) j.frame = false;
+            return;
+        }
+        switch (j.cmd[0] >> 24) {
+        case 0x81: // setup: voice count, voice buffer, render tables, ADPCM filters, effects buffer
+            if (j.cmd.size() != 5) m.loud_stop("JAudio: setup with an unexpected length", u32(j.cmd.size()));
+            j.voices = j.cmd[0] & 0xFFFF; j.voice_buf = j.cmd[1]; j.render_tables = j.cmd[2];
+            j.adpcm_filters = j.cmd[3]; j.fx_buf = j.cmd[4];
+            std::fprintf(stderr, "beyblade-gc: JAudio setup: %u voices at %08x, tables %08x, filters %08x, effects %08x\n",
+                         j.voices, j.voice_buf, j.render_tables, j.adpcm_filters, j.fx_buf);
+            reply(0xF3550000u | (j.cmd[0] >> 16), 2500); // the callback's id: the command's top half
+            break;
+        case 0x82: // sync frame: sub-frames, mixer level, left and right output
+            if (j.cmd.size() != 3) m.loud_stop("JAudio: sync frame with an unexpected length", u32(j.cmd.size()));
+            j.sub_frames = (j.cmd[0] >> 16) & 0xFF; j.mixer_level = j.cmd[0] & 0xFFFF;
+            j.out_left = j.cmd[1]; j.out_right = j.cmd[2];
+            j.sub_frame = 0;
+            j.frame = j.sub_frames != 0;
+            break;
+        default:
+            m.loud_stop("JAudio: unknown command", j.cmd[0]);
+        }
+        return;
     }
     // ucode 0/2 (none/INIT): mails are accepted and dropped; the INIT
     // task-switch sequence is handled when the game uploads tasks there.
@@ -1084,8 +1641,8 @@ void di_start(Machine& m) {
     const u32 len = m.di_regs[6];
     if (m.di_trace_left > 0) {
         --m.di_trace_left;
-        std::fprintf(stderr, "[di] cmd=%02x off=%08x len=%x mar=%08x sr=%x pc=%08x\n", cmd, m.di_regs[3] << 2,
-                     m.di_regs[4], m.di_regs[5], m.di_regs[0], m.cpu.pc);
+        std::fprintf(stderr, "[di] cmd=%02x off=%08x len=%x mar=%08x dmalen=%x sr=%x pc=%08x field=%llu\n", cmd, m.di_regs[3] << 2,
+                     m.di_regs[4], m.di_regs[5], m.di_regs[6], m.di_regs[0], m.cpu.pc, (unsigned long long)m.fields);
     }
     u64 delay = 20000;
     switch (cmd) {
@@ -1227,7 +1784,26 @@ void host_gx_lift(int mode) {
 // (the draw stays open and leaves as one record); inside a GX scope the
 // pending whole commands leave as records. Anything else would need a
 // FIFO byte path, which this port does not have: loud stop.
+// The CP link is off (a display list is recording): the bytes go into guest RAM at the PI FIFO write pointer,
+// in 32-byte bursts that wrap from the FIFO's end to its base, as the console's processor interface does.
+void gp_record(Machine& m, u64 value, u8 size) {
+    for (int i = int(size) - 1; i >= 0; --i) {
+        const u32 a = (m.pi_wptr + m.pi_burst) & 0x01FFFFFFu;
+        if (a >= kRamSize) m.loud_stop("display-list byte outside guest RAM", m.pi_wptr + m.pi_burst);
+        m.ram[a] = u8(value >> (8 * i));
+        ++m.dl_bytes;
+        if (++m.pi_burst == 32u) {
+            m.pi_burst = 0;
+            m.pi_wptr = m.pi_wptr == m.pi_end ? m.pi_base : m.pi_wptr + 32u;
+        }
+    }
+}
+
 void gp_host_store(Machine& m, u64 value, u8 size) {
+    if (!m.gp_linked) {
+        gp_record(m, value, size);
+        return;
+    }
     if (!m.gp_buf || !m.gp_n) m.loud_stop("gather-pipe store before Direct GX was wired", u32(value));
     if (*m.gp_n + size > kGpBufBytes) {
         if (m.gx_draw_open && *m.gx_draw_open) {
@@ -1249,15 +1825,23 @@ void pe_update_irq(Machine& m); // fwd
 // game cannot reuse vertex or texture memory the renderer still reads).
 void det_sync(Machine& m) {
     EopSession& e = m.eop;
+    if (m.fin_after_token && !(m.pe_ctrl & 0x4)) { // the token is acknowledged: now the draw-done
+        m.fin_after_token = false;
+        m.pe_ctrl |= 0x8;
+        pe_update_irq(m);
+    }
     if (e.fin_req == m.det_fin_raised && e.host_tokens.empty()) return;
     m.gpu_wait_s += e.wait_executed();
-    if (e.fin_req != m.det_fin_raised) {
-        m.det_fin_raised = e.fin_req;
-        m.pe_ctrl |= 0x8;
-    }
-    for (; !e.host_tokens.empty(); e.host_tokens.pop_front()) {
+    for (auto& tk : e.host_tokens)
+        if (tk.at == ~0ull) tk.at = m.now;
+    for (; !e.host_tokens.empty() && m.now >= e.host_tokens.front().at + kTokenLagCycles; e.host_tokens.pop_front()) {
         m.pe_token = u16(e.host_tokens.front().value);
         if (e.host_tokens.front().irq) m.pe_ctrl |= 0x4;
+    }
+    if (e.fin_req != m.det_fin_raised && e.host_tokens.empty()) { // a draw-done waits behind a token still in flight
+        m.det_fin_raised = e.fin_req;
+        if (m.pe_ctrl & 0x4) m.fin_after_token = true; // as the GPU would: the finish comes after the token's handler
+        else m.pe_ctrl |= 0x8;
     }
     pe_update_irq(m);
 }
@@ -1319,6 +1903,48 @@ void vi_present(Machine& m) {
     m.eop.frame_count(m.fields);
 }
 
+// ------------------------------------------------------------- LAN play
+// At the start of every field: this device's pad (the window's port 1: keyboard and first controller) goes to the
+// session, and the pair for this field comes back for ports 1 and 2. When the session ends (the other player left,
+// stopped answering, or the games went out of step) the game stops with the reason.
+void lan_field(Machine& m) {
+    m.lan->hash_slice(m.fields, m.ram, kRamSize);
+    auto s8 = [](s32 v) { return int8_t(std::clamp<s32>(v, -128, 127)); };
+    bey::LanPad local;
+    local.buttons = uint16_t(m.live[0].buttons.load());
+    local.x = s8(m.live[0].x.load()); local.y = s8(m.live[0].y.load());
+    local.cx = s8(m.live[0].cx.load()); local.cy = s8(m.live[0].cy.load());
+    local.l = uint8_t(std::min<u32>(m.live[0].l.load(), 255)); local.r = uint8_t(std::min<u32>(m.live[0].r.load(), 255));
+    bey::LanPad pair[2];
+    std::string why;
+    if (!m.lan->exchange(m.fields, local, pair, why)) {
+        std::fprintf(stderr, "beyblade-gc: LAN: %s\n", why.c_str());
+        m.lan_on = false;
+        m.quit = true;
+        m.stop_reason = "LAN session ended: " + why;
+        return;
+    }
+    if (BENV("BEY_TRACE_LAN")) { // diagnostics: this device's sample and the latched pair, when they change
+        static uint64_t last = ~0ull;
+        uint64_t k = 0;
+        std::memcpy(&k, &pair[0], 8);
+        uint64_t k2 = 0;
+        std::memcpy(&k2, &pair[1], 8);
+        k ^= k2 * 0x9E3779B97F4A7C15ull;
+        if (k != last)
+            std::fprintf(stderr, "[lan] field %llu local %04x %d,%d live %d,%d pair %04x %d,%d / %04x %d,%d\n",
+                         (unsigned long long)m.fields, local.buttons, local.x, local.y, m.live[0].x.load(), m.live[0].y.load(),
+                         pair[0].buttons, pair[0].x, pair[0].y, pair[1].buttons, pair[1].x, pair[1].y);
+        last = k;
+    }
+    for (int i = 0; i < 2; ++i) {
+        PadState& p = m.lan_pads[i];
+        p.buttons = pair[i].buttons;
+        p.x = pair[i].x; p.y = pair[i].y; p.cx = pair[i].cx; p.cy = pair[i].cy;
+        p.l = pair[i].l; p.r = pair[i].r;
+    }
+}
+
 // ------------------------------------------------------------- SI pads
 void si_update_irq(Machine& m) {
     const bool tc = (m.si_comcsr & 0x80000000u) && (m.si_comcsr & 0x40000000u);
@@ -1326,14 +1952,18 @@ void si_update_irq(Machine& m) {
     m.pi_set(Machine::PI_SI, tc || rd);
 }
 
-void si_fill_pad_report(Machine& m, int ch, uint8_t* dst) {
+PadState current_pad(const Machine& m, int ch) {
+    if (m.lan_on) return ch < 2 ? m.lan_pads[ch] : PadState{};
     PadState pad = m.pads[ch];
-    {
-        pad.buttons = m.live[ch].buttons.load();
-        pad.x = m.live[ch].x.load(); pad.y = m.live[ch].y.load();
-        pad.cx = m.live[ch].cx.load(); pad.cy = m.live[ch].cy.load();
-        pad.l = m.live[ch].l.load(); pad.r = m.live[ch].r.load();
-    }
+    pad.buttons = m.live[ch].buttons.load();
+    pad.x = m.live[ch].x.load(); pad.y = m.live[ch].y.load();
+    pad.cx = m.live[ch].cx.load(); pad.cy = m.live[ch].cy.load();
+    pad.l = m.live[ch].l.load(); pad.r = m.live[ch].r.load();
+    return pad;
+}
+
+void si_fill_pad_report(Machine& m, int ch, uint8_t* dst) {
+    PadState pad = current_pad(m, ch);
     auto stick = [](int32_t v) { return uint8_t(std::clamp(v, -128, 127) + 128); };
     dst[0] = 0x09; dst[1] = 0x00; dst[2] = 0x00;
     dst[3] = uint8_t((pad.buttons >> 8) & 0xFF);
@@ -1350,6 +1980,7 @@ bool si_pad_present(const Machine& m, int ch) {
     // Channel 0 carries the window pad (keyboard and the first
     // controller). Channels 1-3 answer while the renderer reports a
     // controller on that port, so a second controller is player 2.
+    if (m.lan_on) return ch < 2; // LAN play: the host's pad and the joiner's
     return ch == 0 || (ch < 4 && m.live[ch].connected.load());
 }
 
@@ -1406,13 +2037,7 @@ void si_poll(Machine& m) {
         const u32 out = (u32(m.mmio[(0x6400 + ch * 12) / 2]) << 16) | m.mmio[(0x6402 + ch * 12) / 2];
         const u32 mode = (out >> 8) & 7u;
         if (mode != 3) m.loud_stop("SI poll in an analog mode other than 3", out);
-        PadState pad = m.pads[ch];
-        {
-            pad.buttons = m.live[ch].buttons.load();
-            pad.x = m.live[ch].x.load(); pad.y = m.live[ch].y.load();
-            pad.cx = m.live[ch].cx.load(); pad.cy = m.live[ch].cy.load();
-            pad.l = m.live[ch].l.load(); pad.r = m.live[ch].r.load();
-        }
+        PadState pad = current_pad(m, ch);
         if (ch == 0) {
             // Replay: BEY_PAD_REPLAY=FILE of "FIELD BUTTONS X Y" lines (as
             // BEY_PAD_RECORD writes them): the pad takes each line's state from
@@ -1481,6 +2106,37 @@ void si_poll(Machine& m) {
         m.si_comcsr |= 0x10000000u; // RDSTINT flag
         si_update_irq(m);
     }
+}
+
+// ---------------------------------------------------------- CP FIFO pointers and breakpoint
+u64 gx_pos(const Machine& m) { const tnrp::NimbusGxStream* s = m.eop.gx_stream(); return s ? s->fifo_pos : 0; }
+u32 fifo_size(const Machine& m) { return m.cp_end >= m.cp_base ? m.cp_end - m.cp_base + 32u : 32u; }
+// The write pointer now: where the game set it, advanced by the stream written since, wrapping inside the FIFO.
+u32 cp_write_ptr(const Machine& m) {
+    if (!m.cp_active) return m.cp_wptr;
+    const u32 size = fifo_size(m);
+    const u32 from = (m.cp_wptr - m.cp_base) % size;
+    return m.cp_base + u32((u64(from) + (gx_pos(m) - m.cp_pos0)) % size) / 32u * 32u;
+}
+void cp_set_wptr(Machine& m, u32 w) { m.cp_wptr = w; m.cp_pos0 = gx_pos(m); }
+bool cp_at_breakpoint(const Machine& m) { return m.bp_active && gx_pos(m) >= m.bp_offset; }
+u32 cp_bp_addr(const Machine& m) { return ((u32(m.mmio[0x3E / 2]) << 16) | m.mmio[0x3C / 2]) & 0x3FFFFFE0u; }
+// The read pointer: the write pointer, or the breakpoint while the stream has not reached it.
+u32 cp_read_ptr(const Machine& m) { return m.bp_active && !cp_at_breakpoint(m) ? cp_bp_addr(m) : cp_write_ptr(m); }
+void cp_update_irq(Machine& m) { m.pi_set(Machine::PI_CP, cp_at_breakpoint(m) && (m.mmio[0x02 / 2] & 0x20)); }
+void cp_update_breakpoint(Machine& m) {
+    m.bp_active = (m.mmio[0x02 / 2] & 0x2) != 0;
+    if (m.bp_active) {
+        const u32 size = fifo_size(m), bp = cp_bp_addr(m), w = cp_write_ptr(m) & 0x3FFFFFE0u;
+        const u32 dist = (w >= bp ? w - bp : w + size - bp) % size;
+        const u64 pos = gx_pos(m);
+        m.bp_offset = pos >= dist ? pos - dist : 0;
+    }
+    if (BENV("BEY_TRACE_BP"))
+        std::fprintf(stderr, "[bp] t=%.4f ctrl=%04x bp=%08x wptr=%08x active=%d bp_off=%llu pos=%llu pc=%08x lr=%08x\n",
+                     double(m.now) / double(kCpuHz), m.mmio[0x02 / 2], cp_bp_addr(m), cp_write_ptr(m), m.bp_active,
+                     (unsigned long long)m.bp_offset, (unsigned long long)gx_pos(m), m.cpu.pc, m.cpu.lr);
+    cp_update_irq(m);
 }
 
 // ---------------------------------------------------------- MMIO core
@@ -1552,17 +2208,21 @@ u16 mmio_read16(Machine& m, u32 addr) {
     switch (page) {
     case 0x0000: { // CP
         const u32 o = off & 0x7E;
-        if (o == 0x00) return u16(0x000E | (m.cp_rptr == m.cp_wptr ? 0x10 : 0)); // idle + breakpoint
+        if (o == 0x00 || (o >= 0x30 && o <= 0x3A)) gx_flush(m); // the pointers follow the stream written so far
+        if (o == 0x00) return u16(0x000E | (cp_at_breakpoint(m) ? 0x10 : 0)); // underflow, read idle, cmd idle, breakpoint
         if (o == 0x30 || o == 0x32) {
-            const u32 d = m.cp_wptr >= m.cp_rptr ? m.cp_wptr - m.cp_rptr : (m.cp_end - m.cp_rptr) + (m.cp_wptr - m.cp_base);
+            const u32 w = cp_write_ptr(m), r = cp_read_ptr(m);
+            const u32 d = (w >= r ? w - r : w + fifo_size(m) - r) % fifo_size(m);
             return u16(o == 0x30 ? (d & 0xFFFF) : (d >> 16));
         }
-        if (o == 0x34) return u16(m.cp_wptr & 0xFFFF);
-        if (o == 0x36) return u16(m.cp_wptr >> 16);
-        if (o == 0x38) return u16(m.cp_rptr & 0xFFFF);
-        if (o == 0x3A) return u16(m.cp_rptr >> 16);
-        if (o == 0x3C) return u16(m.cp_base & 0xFFFF);
-        if (o == 0x3E) return u16(m.cp_base >> 16);
+        if (o == 0x34) return u16(cp_write_ptr(m) & 0xFFFF);
+        if (o == 0x36) return u16(cp_write_ptr(m) >> 16);
+        if (o == 0x38) return u16(cp_read_ptr(m) & 0xFFFF);
+        if (o == 0x3A) return u16(cp_read_ptr(m) >> 16);
+        if (o == 0x20) return u16(m.cp_base & 0xFFFF);
+        if (o == 0x22) return u16(m.cp_base >> 16);
+        if (o == 0x24) return u16(m.cp_end & 0xFFFF);
+        if (o == 0x26) return u16(m.cp_end >> 16);
         return m.mmio[addr / 2];
     }
     case 0x1000: { // PE (GX pixel engine)
@@ -1589,12 +2249,16 @@ u16 mmio_read16(Machine& m, u32 addr) {
         // FIFO base / end / write pointer: 32-bit registers, high half at the
         // lower address like the cause and mask (GXGetFifoPtrs reads the write
         // pointer as one word and makes it cached: OSPhysicalToCached).
+        if (!m.gp_linked && off >= 0x0C && off <= 0x16) {
+            const u32 r = off < 0x10 ? m.pi_base : off < 0x14 ? m.pi_end : m.pi_wptr;
+            return (off & 2) ? u16(r & 0xFFFF) : u16(r >> 16);
+        }
         if (off == 0x0C) return u16(m.cp_base >> 16);
         if (off == 0x0E) return u16(m.cp_base & 0xFFFF);
         if (off == 0x10) return u16(m.cp_end >> 16);
         if (off == 0x12) return u16(m.cp_end & 0xFFFF);
-        if (off == 0x14) return u16(m.cp_wptr >> 16);
-        if (off == 0x16) return u16(m.cp_wptr & 0xFFFF);
+        if (off == 0x14) { gx_flush(m); return u16(cp_write_ptr(m) >> 16); }
+        if (off == 0x16) { gx_flush(m); return u16(cp_write_ptr(m) & 0xFFFF); }
         return m.mmio[addr / 2];
     case 0x4000: // MI
         return 0;
@@ -1679,6 +2343,21 @@ u16 mmio_read16(Machine& m, u32 addr) {
     }
 }
 
+// CP_CTRL bit 4 (GPLinkEnable): on, the gather pipe feeds the GP (the core's typed records); off, a display list
+// is recording into the CPU FIFO (the core's stores come here, and go into RAM).
+void set_gp_link(Machine& m, bool on) {
+    if (on == m.gp_linked) return;
+    if (!on && m.gx_draw_open && *m.gx_draw_open) m.loud_stop("CP link turned off inside an open draw", *m.gx_draw_open);
+    m.gp_linked = on;
+    for (Core& c : m.cores)
+        if (c.gp_direct) *c.gp_direct = on ? 1 : 0;
+    if (!on) ++m.dl_lists;
+    if (BENV("BEY_TRACE_DL"))
+        std::fprintf(stderr, "[dl] link %s pc=%08x lr=%08x pi base=%08x end=%08x wptr=%08x lists=%llu bytes=%llu\n", on ? "on" : "off",
+                     m.cpu.pc, m.cpu.lr, m.pi_base, m.pi_end, m.pi_wptr, (unsigned long long)m.dl_lists,
+                     (unsigned long long)m.dl_bytes);
+}
+
 void mmio_write16(Machine& m, u32 addr, u16 v) {
     const u32 page = flipper_block(addr);
     const u32 off = addr - page;
@@ -1687,17 +2366,19 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
     case 0x0000: { // CP
         const u32 o = off & 0x7E;
         if (o <= 0x02) gx_flush(m); // link/control change: finish the old stream segment first
-        if (o == 0x3C) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
-        if (o == 0x3E) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
-        if (o == 0x34) m.cp_wptr = (m.cp_wptr & 0xFFFF0000u) | v;
-        if (o == 0x36) m.cp_wptr = (m.cp_wptr & 0xFFFF) | (u32(v) << 16);
+        if (o == 0x02) set_gp_link(m, (v & 0x10) != 0);
+        // CP FIFO registers (GXSetGPFifo): base 0x20, end 0x24, write pointer 0x34, read pointer 0x38, breakpoint
+        // 0x3C (kept in mmio); 32-bit values written as low half then high half.
+        if (o == 0x20) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
+        if (o == 0x22) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
+        if (o == 0x24) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
+        if (o == 0x26) m.cp_end = (m.cp_end & 0xFFFF) | (u32(v) << 16);
+        if (o == 0x34) cp_set_wptr(m, (m.cp_wptr & 0xFFFF0000u) | v);
+        if (o == 0x36) cp_set_wptr(m, (m.cp_wptr & 0xFFFF) | (u32(v) << 16));
         if (o == 0x38) m.cp_rptr = (m.cp_rptr & 0xFFFF0000u) | v;
         if (o == 0x3A) m.cp_rptr = (m.cp_rptr & 0xFFFF) | (u32(v) << 16);
-        if (o == 0x0C) m.cp_base = (m.cp_base & 0xFFFF0000u) | v; // some SDKs use the base at 0x0C
-        if (o == 0x0E) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
-        if (o == 0x10) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
-        if (o == 0x12) m.cp_end = (m.cp_end & 0xFFFF) | (u32(v) << 16);
         m.cp_active = m.cp_base != 0 && m.cp_end > m.cp_base;
+        if (o == 0x02 || o == 0x3C || o == 0x3E) cp_update_breakpoint(m);
         break;
     }
     case 0x1000: { // PE
@@ -1728,13 +2409,21 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
             }
             m.pi_mask = (m.pi_mask & 0xFFFF0000u) | v;
         }
-        if (off == 0x0C) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x0E) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
-        if (off == 0x10) m.cp_end = (m.cp_end & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x12) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
-        if (off == 0x14) m.cp_wptr = (m.cp_wptr & 0xFFFF) | (u32(v) << 16);
-        if (off == 0x16) m.cp_wptr = (m.cp_wptr & 0xFFFF0000u) | v;
-        m.cp_active = m.cp_base != 0 && m.cp_end > m.cp_base;
+        if (off >= 0x0C && off <= 0x16) {
+            u32& r = off < 0x10 ? m.pi_base : off < 0x14 ? m.pi_end : m.pi_wptr;
+            r = (off & 2) ? ((r & 0xFFFF0000u) | v) : ((r & 0xFFFF) | (u32(v) << 16));
+            r &= ~31u;
+            if (off >= 0x14) m.pi_burst = 0;
+        }
+        if (m.gp_linked) { // (a recording's GXSetCPUFifo moves the CPU FIFO only: the GP's stays where it is)
+            if (off == 0x0C) m.cp_base = (m.cp_base & 0xFFFF) | (u32(v) << 16);
+            if (off == 0x0E) m.cp_base = (m.cp_base & 0xFFFF0000u) | v;
+            if (off == 0x10) m.cp_end = (m.cp_end & 0xFFFF) | (u32(v) << 16);
+            if (off == 0x12) m.cp_end = (m.cp_end & 0xFFFF0000u) | v;
+            if (off == 0x14) cp_set_wptr(m, (m.cp_wptr & 0xFFFF) | (u32(v) << 16));
+            if (off == 0x16) cp_set_wptr(m, (m.cp_wptr & 0xFFFF0000u) | v);
+            m.cp_active = m.cp_base != 0 && m.cp_end > m.cp_base;
+        }
         break;
     case 0x5000: // DSP / ARAM / AI DMA
         switch (off) {
@@ -1777,8 +2466,19 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
             const u32 count = m.ar_cnt & 0x7FFFFFFFu;
             const bool to_aram = (m.ar_cnt & 0x80000000u) == 0;
             uint8_t* main_ptr = m.ram_ptr(m.ar_mm, count);
-            const u32 a = m.ar_ar & (u32(m.aram.size()) - 1);
-            if (main_ptr && a + count <= m.aram.size()) {
+            // ARAM addresses past the 16 MiB on the board go to the expansion port, where nothing is plugged in: writes
+            // are dropped and reads give zeros (as the reference). Wrapping them into ARAM made the SDK's size probe
+            // (__ARChecksize) find a 4 MiB expansion: the game then believed in 20 MiB of ARAM.
+            const u32 a = m.ar_ar & 0x03FFFFE0u;
+            static int aram_trace_left = BENV("BEY_TRACE_ARAM") ? std::atoi(BENV("BEY_TRACE_ARAM")) : 0;
+            if (aram_trace_left > 0) { // diagnostics: BEY_TRACE_ARAM=N logs the first N ARAM DMAs
+                --aram_trace_left;
+                std::fprintf(stderr, "[aram] field %llu %s mm=%08x ar=%08x cnt=%x pc=%08x lr=%08x\n", (unsigned long long)m.fields,
+                             to_aram ? "RAM->ARAM" : "ARAM->RAM", m.ar_mm, a, count, u32(m.cpu.pc), m.cpu.lr);
+            }
+            if (main_ptr && a >= m.aram.size()) {
+                if (!to_aram) std::memset(main_ptr, 0, count);
+            } else if (main_ptr && a + count <= m.aram.size()) {
                 if (to_aram) std::memcpy(m.aram.data() + a, main_ptr, count);
                 else std::memcpy(main_ptr, m.aram.data() + a, count);
             } else {
@@ -2047,11 +2747,35 @@ u64 ext_read(NimbusCPU* cpu, u32 addr, u8 size) {
         m.cpu.timebase = m.tb_base + (m.now + m.slice_extra) / kTbRatio;
         return mmio_read(m, addr & 0xFFFFFFu, size);
     }
+    if (m.vmem && addr >= kVmemBase && u64(addr) + size <= u64(kVmemBase) + kVmemSize) {
+        const u8* p = m.vmem + (addr - kVmemBase);
+        u64 v = 0;
+        for (u8 i = 0; i < size; ++i) v = (v << 8) | p[i];
+        return v;
+    }
     if (addr >= kLcBase && addr + size <= kLcBase + kLcSize) {
         const u8* p = m.lc.data() + (addr - kLcBase);
         u64 v = 0;
         for (u8 i = 0; i < size; ++i) v = (v << 8) | p[i];
         return v;
+    }
+    if ((addr & 0xFF000000u) == 0xC8000000u) {
+        // EFB peek through the EFB window. Depth (GXPeekZ, bit 22): Eye of
+        // Providence's latest depth snapshot (one frame old) when it has one
+        // (0.1.3+); Super Mario Sunshine's TSunModel reads the depth under the
+        // sun this way for its glare. The answer comes from the renderer, so
+        // it is not deterministic: BEY_EFB_PEEK=0 answers 0 as the Nimbus host
+        // does (exact replays). Colour (GXPeekARGB) and no snapshot yet: 0.
+        static const bool peek_on = !(BENV("BEY_EFB_PEEK") && !std::strcmp(BENV("BEY_EFB_PEEK"), "0"));
+        unsigned z = 0;
+        if (peek_on && !m.lan_on && (addr & 0x400000u) && m.eop.efb_peek_z((addr >> 2) & 0x3FFu, (addr >> 12) & 0x3FFu, z)) {
+            ++m.efb_peeks_served;
+            return z & 0xFFFFFFu;
+        }
+        if (m.efb_peeks++ < 3)
+            std::fprintf(stderr, "beyblade-gc: EFB peek %08x (x %u y %u %s) answered 0 (no EFB read-back yet)\n", addr,
+                         (addr >> 2) & 0x3FFu, (addr >> 12) & 0x3FFu, (addr & 0x400000u) ? "Z" : "colour");
+        return 0;
     }
     m.loud_stop("read from unmapped address", addr);
 }
@@ -2074,9 +2798,18 @@ void ext_write(NimbusCPU* cpu, u32 addr, u64 value, u8 size) {
         mmio_write(m, addr & 0xFFFFFFu, value, size);
         return;
     }
+    if (m.vmem && addr >= kVmemBase && u64(addr) + size <= u64(kVmemBase) + kVmemSize) {
+        u8* p = m.vmem + (addr - kVmemBase);
+        for (int i = int(size) - 1; i >= 0; --i, value >>= 8) p[i] = u8(value);
+        return;
+    }
     if (addr >= kLcBase && addr + size <= kLcBase + kLcSize) {
         u8* p = m.lc.data() + (addr - kLcBase);
         for (int i = int(size) - 1; i >= 0; --i, value >>= 8) p[i] = u8(value);
+        return;
+    }
+    if ((addr & 0xFF000000u) == 0xC8000000u) { // EFB poke: ignored, as the Nimbus host does
+        if (m.efb_pokes++ < 3) std::fprintf(stderr, "beyblade-gc: EFB poke %08x ignored (no EFB write-back)\n", addr);
         return;
     }
     m.loud_stop("write to unmapped address", addr);
@@ -2135,11 +2868,45 @@ void cache_control_hook(NimbusCPU* cpu, u8 op, u32 ea, u32 cia) {
     (void)cpu; (void)op; (void)ea; (void)cia;
     // RAM is coherent in this model; cache maintenance is a no-op.
 }
+// System instructions a lifted core hands back to the host. Kit 07 cores
+// answer these themselves; the Nimbus 2.4 GameCube cores leave them here
+// (the same set the 2.4 host answered, same owner). Anything else is a loud
+// stop: there is no interpreter.
 void instruction_fallback(NimbusCPU* cpu, u32 instruction, u32 cia) {
-    (void)cpu;
     Machine& m = *g_machine;
-    m.loud_stop("untranslated instruction reached the host (no interpreter fallback)", cia);
-    (void)instruction;
+    const u32 op = instruction >> 26, xo = (instruction >> 1) & 0x3FF;
+    const u32 rd = (instruction >> 21) & 31, ra = (instruction >> 16) & 31, rb = (instruction >> 11) & 31;
+    const u16 spr = u16(ra | (rb << 5));
+    cpu->pc = cia + 4;
+    if (op == 31) {
+        switch (xo) {
+        case 86: case 54: case 470: case 982: case 246: case 278: // dcbf dcbst dcbi icbi dcbtst dcbt
+        case 598: case 854: case 566:                             // sync eieio tlbsync
+        case 306:                                                 // tlbie: no TLB is modelled
+            return;
+        case 339: cpu->gpr[rd] = m.ppc_mfspr(cpu, spr, cia); return;     // mfspr
+        case 467: m.ppc_mtspr(cpu, spr, cpu->gpr[rd], cia); return;      // mtspr
+        case 371: cpu->gpr[rd] = spr == 269 ? u32(cpu->timebase >> 32) : u32(cpu->timebase); return; // mftb
+        case 83: cpu->gpr[rd] = cpu->msr; return;                          // mfmsr
+        case 146: cpu->msr = cpu->gpr[rd]; return;                         // mtmsr
+        case 595: cpu->gpr[rd] = cpu->sr[ra & 15]; return;                 // mfsr
+        case 210: cpu->sr[ra & 15] = cpu->gpr[rd]; return;                 // mtsr
+        case 659: cpu->gpr[rd] = cpu->sr[cpu->gpr[rb] >> 28]; return;      // mfsrin
+        case 242: cpu->sr[cpu->gpr[rb] >> 28] = cpu->gpr[rd]; return;      // mtsrin
+        case 1014: {                                                       // dcbz
+            const u32 ea = ((ra ? cpu->gpr[ra] : 0) + cpu->gpr[rb]) & ~31u;
+            if (uint8_t* q = m.ram_ptr(ea, 32)) std::memset(q, 0, 32);
+            else m.loud_stop("dcbz outside guest RAM", ea);
+            return;
+        }
+        default: break;
+        }
+    } else if (op == 19 && xo == 150) {
+        return; // isync
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "untranslated instruction %08x reached the host (no interpreter fallback)", instruction);
+    m.loud_stop(buf, cia);
 }
 
 int sc_hle_handler(NimbusCPU* cpu, u32 cia);
@@ -2251,6 +3018,7 @@ bool host_call_hook(NimbusCPU* cpu, u32 address) {
                 else if (bo == 4) take = !cr_bit;
                 else handled = false;
                 if (handled && take) next_pc = (cpu->ctr & ~3u) - kRamBase;
+            } else if (f_xo == 150) { // isync: nothing to synchronise in this model
             } else if (f_xo == 0) { // mcrf: CR field BF <- CR field BFA
                 const u32 bf = (w >> 23) & 7u, bfa = (w >> 18) & 7u;
                 const u32 v = (cpu->cr >> (28 - 4 * bfa)) & 0xFu;
@@ -2554,6 +3322,7 @@ void fire_events(Machine& m) {
             m.schedule(EV_VI, e.at + kViHalfLineCycles);
             if (m.vi_half_line == 0 || m.vi_half_line == kViHalfLinesPerFrame / 2) {
                 ++m.fields;
+                if (m.lan_on) lan_field(m);
                 if (m.opt.status_every && m.fields % m.opt.status_every == 0) {
                     const uint8_t* polled = m.ram_ptr(m.cpu.gpr[31], 2);
                     if (BENV("BEY_TRACE_FONT")) {
@@ -2630,7 +3399,11 @@ void fire_events(Machine& m) {
             card_flush(m);
             break;
         case EV_DSP_MAIL:
-            dsp_push(m, e.arg, true);
+            if (m.ucode == 4 && (e.arg >> 16) == 0xF355u) { // JAudio: DSP_SYNC, then the mail syncDSP reads
+                dsp_push(m, 0xDCD10004u, true);
+                dsp_push(m, u32(e.arg), false);
+            } else
+                dsp_push(m, e.arg, true);
             break;
         case EV_AI_DMA: {
             // One AI-DMA buffer played: AIDINT in DSPCR; the DMA restarts
@@ -2689,15 +3462,289 @@ void live_input(const SagasLivePad* pad) {
     lp.r.store(pad->r);
 }
 
+// ---------------------------------------------------------- save states
+// A state is taken between two dispatches of the core, where the whole machine is the CPU registers, guest RAM, ARAM,
+// the devices below, the active core's Direct GX gather state and the GX register file the renderer was last handed
+// (GxShadow). The renderer's own caches are not part of it: a load resets its stream and hands it every register
+// again. The memory card is not part of it either: a load never takes a player's saves back.
+constexpr char kStateMagic[8] = {'F', 'N', 'S', 'T', 'A', 'T', 'E', '1'};
+constexpr u32 kStateVersion = 1;
+std::atomic<bool> g_state_save{false}, g_state_load{false};
+std::string g_state_load_path; // empty: the newest state (set before g_state_load)
+bool g_pace_reset = false;     // guest time moved under the pacing and the overlay's counters
+
+struct StateIO {
+    bool saving;
+    std::vector<u8>& buf;
+    size_t pos = 0;
+    bool ok = true;
+    void raw(void* p, size_t n) {
+        if (saving) {
+            const u8* q = static_cast<const u8*>(p);
+            buf.insert(buf.end(), q, q + n);
+        } else if (!ok || n > buf.size() - pos) {
+            ok = false;
+        } else {
+            std::memcpy(p, buf.data() + pos, n);
+            pos += n;
+        }
+    }
+    template <class T> void pod(T& v) {
+        static_assert(std::is_trivially_copyable<T>::value, "state fields are plain data");
+        raw(&v, sizeof v);
+    }
+    template <class T> void vec(std::vector<T>& v) {
+        u64 n = v.size();
+        pod(n);
+        if (!saving) {
+            if (!ok || n > (u64(1) << 28)) { ok = false; return; }
+            v.resize(size_t(n));
+        }
+        raw(v.data(), size_t(n) * sizeof(T));
+    }
+    template <class T> void deq(std::deque<T>& d) {
+        u64 n = d.size();
+        pod(n);
+        if (saving) {
+            for (T& x : d) pod(x);
+        } else {
+            if (!ok || n > (u64(1) << 20)) { ok = false; return; }
+            d.clear();
+            for (u64 i = 0; i < n && ok; ++i) {
+                T x{};
+                pod(x);
+                d.push_back(x);
+            }
+        }
+    }
+};
+
+// The lift a state belongs to: every core's function table (begin, limit per function) and module facts.
+u64 state_core_fingerprint(const Machine& m) {
+    u64 h = 0xCBF29CE484222325ull;
+    auto mix = [&](const void* p, size_t n) {
+        const u8* b = static_cast<const u8*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001B3ull;
+    };
+    for (const Core& c : m.cores) {
+        const NimbusModule* mod = c.module;
+        mix(&mod->entry, sizeof mod->entry);
+        mix(&mod->state_bytes, sizeof mod->state_bytes);
+        mix(&mod->function_count, sizeof mod->function_count);
+        mix(mod->functions, sizeof(NimbusCodeRange) * mod->function_count);
+        mix(&c.rel_id, sizeof c.rel_id);
+        mix(&c.rel_base, sizeof c.rel_base);
+    }
+    return h;
+}
+
+// Every field of the machine a state holds, in one order for saving and loading.
+void state_fields(Machine& m, StateIO& io) {
+    io.raw(&m.cpu, offsetof(NimbusCPU, external_read)); // registers up to the host's hooks and pointers
+    io.raw(m.ram, kRamSize);
+    u64 aram = m.aram.size();
+    io.pod(aram);
+    if (aram != m.aram.size()) { io.ok = false; return; }
+    io.raw(m.aram.data(), m.aram.size());
+
+    io.pod(m.now); io.pod(m.fields); io.pod(m.xfb_flips); io.pod(m.draws_at_present); io.pod(m.copies_at_present);
+    io.pod(m.idle_skipped); io.pod(m.scene_rel);
+    io.vec(m.events);
+    io.pod(m.pi_cause); io.pod(m.pi_mask);
+    io.vec(m.mmio);
+    io.pod(m.vi_started); io.pod(m.xfb_address); io.pod(m.vi_half_line);
+    io.pod(m.cp_base); io.pod(m.cp_end); io.pod(m.cp_wptr); io.pod(m.cp_rptr);
+    // cp_pos0 is a position in the renderer's stream, which only moves on: kept as its distance behind the stream.
+    tnrp::NimbusGxStream* s = m.eop.gx_stream();
+    u64 behind = io.saving ? s->fifo_pos - m.cp_pos0 : 0;
+    io.pod(behind);
+    if (!io.saving) m.cp_pos0 = s->fifo_pos - behind;
+    io.pod(m.bp_active); io.pod(m.bp_offset); io.pod(m.cp_active);
+    io.pod(m.gp_linked); io.pod(m.pi_base); io.pod(m.pi_end); io.pod(m.pi_wptr); io.pod(m.pi_burst);
+    io.pod(m.dl_bytes); io.pod(m.dl_lists);
+    io.pod(m.pe_token); io.pod(m.pe_ctrl); io.pod(m.fin_after_token);
+    io.pod(m.dec_armed); io.pod(m.dec_pending); io.pod(m.dec_deadline); io.pod(m.tb_base); io.pod(m.slice_extra);
+    io.pod(m.lc); io.pod(m.spr_store);
+    io.pod(m.pads);
+    io.pod(m.si_comcsr); io.pod(m.si_poll_reg); io.pod(m.si_sr); io.pod(m.si_poll_next_at);
+    io.pod(m.mc_cmd); io.pod(m.mc_pos); io.pod(m.mc_addr); io.pod(m.mc_buf); io.pod(m.mc_status);
+    io.pod(m.mc_irq_switch); io.pod(m.mc_irq_set); io.pod(m.exi_csr);
+    io.pod(m.ipl_pending); io.pod(m.ipl_pending_n); io.pod(m.ipl_cmd); io.pod(m.ipl_cmd_bytes); io.pod(m.ipl_cursor);
+    io.pod(m.sram);
+    io.pod(m.cpu_mailbox); io.deq(m.dsp_mail); io.pod(m.dsp_last_mail); io.pod(m.dspcr); io.pod(m.ucode);
+    io.pod(m.rom_param); io.pod(m.rom_ucode_addr); io.pod(m.rom_ucode_len); io.pod(m.ax_state); io.pod(m.ax_words);
+    io.pod(m.ax);
+    Machine::JAudio& j = m.jaudio;
+    io.pod(j.need); io.pod(j.halt_cmd); io.vec(j.cmd);
+    io.pod(j.voices); io.pod(j.voice_buf); io.pod(j.render_tables); io.pod(j.adpcm_filters); io.pod(j.fx_buf);
+    io.pod(j.sub_frames); io.pod(j.sub_frame); io.pod(j.mixer_level); io.pod(j.out_left); io.pod(j.out_right);
+    io.pod(j.frame); io.pod(j.commands); io.pod(j.sub_frames_done); io.pod(j.voices_ended); io.pod(j.voices_stopped);
+    io.pod(j.dec);
+    io.pod(m.aid_play); io.pod(m.aid_play_len); io.pod(m.ar_mm); io.pod(m.ar_ar); io.pod(m.ar_cnt);
+    io.pod(m.ar_info); io.pod(m.ar_mode); io.pod(m.ar_refresh); io.pod(m.aid_start); io.pod(m.aid_ctrl);
+    io.pod(m.aid_left); io.pod(m.ai_ctrl); io.pod(m.ai_scnt_base); io.pod(m.ai_it); io.pod(m.ai_count_base_cycles);
+    io.pod(m.ai_volume);
+    io.pod(m.dtk_stream); io.pod(m.dtk_stop_at_end); io.pod(m.dtk_pos); io.pod(m.dtk_start); io.pod(m.dtk_len);
+    io.pod(m.dtk_next_start); io.pod(m.dtk_next_len); io.pod(m.dtk_hist); io.pod(m.dtk_last_cycle); io.pod(m.dtk_frac);
+    io.pod(m.di_regs); io.pod(m.di_started);
+
+    // The active core's Direct GX gather state: bytes of commands and of an open draw not yet sent as records.
+    u64 active = m.active_core;
+    io.pod(active);
+    if (!io.saving) {
+        if (active >= m.cores.size() || !m.cores[active].has_gx) { io.ok = false; return; }
+        m.active_core = size_t(active);
+    }
+    Core& c = m.cores[m.active_core];
+    u32 n = *c.gp_n;
+    io.pod(n);
+    if (n > kGpBufBytes) { io.ok = false; return; }
+    io.raw(c.gp_buf, n);
+    if (!io.saving) *c.gp_n = n;
+    io.pod(*c.tail_n); io.pod(*c.draw_open); io.pod(*c.draw_raw); io.pod(*c.last_slot); io.pod(*c.tail_thread);
+    io.raw(c.scopes, sizeof(NgxSlot) * kNgxScopeSlots);
+    io.vec(m.gp_acc);
+
+    io.pod(m.eop.shadow);
+}
+
+std::string state_dir(const Machine& m) {
+    if (!m.opt.state_dir.empty()) return m.opt.state_dir;
+    return m.opt.save_dir + "/../states";
+}
+
+// The newest *.fnstate in the state folder ("" when there is none).
+std::string newest_state(const Machine& m) {
+    const std::string dir = state_dir(m);
+    std::string best;
+    time_t best_t = 0;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (const dirent* e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name.size() < 9 || name.compare(name.size() - 8, 8, ".fnstate")) continue;
+            struct stat st{};
+            const std::string p = dir + "/" + name;
+            if (stat(p.c_str(), &st) == 0 && (best.empty() || st.st_mtime > best_t || (st.st_mtime == best_t && p > best))) {
+                best = p;
+                best_t = st.st_mtime;
+            }
+        }
+        closedir(d);
+    }
+    return best;
+}
+
+void ensure_dir(const std::string& path); // fwd
+void use_core_gx(Machine& m, size_t next); // fwd
+
+// Between dispatches: the renderer has executed every request published so far (gx_flush raised them).
+bool save_state(Machine& m) {
+    m.eop.sync();
+    std::vector<u8> buf;
+    buf.reserve(kRamSize + m.aram.size() + (1u << 20));
+    StateIO io{true, buf};
+    char magic[8];
+    std::memcpy(magic, kStateMagic, 8);
+    io.raw(magic, 8);
+    u32 version = kStateVersion;
+    io.pod(version);
+    char game[8]{};
+    std::memcpy(game, m.module->game, 8);
+    io.raw(game, 8);
+    u64 fp = state_core_fingerprint(m);
+    io.pod(fp);
+    state_fields(m, io);
+    const std::string dir = state_dir(m);
+    ensure_dir(dir);
+    char stamp[32];
+    const time_t t = time(nullptr);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&t));
+    const std::string path = dir + "/" + std::string(m.module->game, strnlen(m.module->game, 6)) + "-" + stamp + "-f" +
+                             std::to_string(m.fields) + ".fnstate";
+    const std::string tmp = path + ".part";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f || std::fwrite(buf.data(), 1, buf.size(), f) != buf.size() || std::fclose(f) != 0 ||
+        std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::fprintf(stderr, "beyblade-gc: save state FAILED: cannot write %s\n", path.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "beyblade-gc: state saved at field %llu: %s (%zu bytes)\n", (unsigned long long)m.fields, path.c_str(),
+                 buf.size());
+    return true;
+}
+
+// A state from another game, lift or version is refused with a reason and the game goes on; a state that fails
+// part-way through (truncated file) is a loud stop, since the machine is then half loaded.
+bool load_state(Machine& m, std::string path) {
+    if (path.empty()) path = newest_state(m);
+    if (path.empty()) {
+        std::fprintf(stderr, "beyblade-gc: load state: no state in %s yet (F5 saves one)\n", state_dir(m).c_str());
+        return false;
+    }
+    if (!m.eop.can_load_states()) {
+        std::fprintf(stderr, "beyblade-gc: load state refused: this Eye of Providence has no stream reset\n");
+        return false;
+    }
+    std::vector<u8> buf;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        buf.resize(size > 0 ? size_t(size) : 0);
+        const bool read_ok = std::fread(buf.data(), 1, buf.size(), f) == buf.size();
+        std::fclose(f);
+        if (!read_ok) buf.clear();
+    }
+    StateIO io{false, buf};
+    char magic[8]{}, game[8]{};
+    u32 version = 0;
+    u64 fp = 0;
+    io.raw(magic, 8);
+    io.pod(version);
+    io.raw(game, 8);
+    io.pod(fp);
+    const char* why = !io.ok || std::memcmp(magic, kStateMagic, 8) ? "not a state of this port"
+                      : version != kStateVersion                     ? "made by another state version"
+                      : std::memcmp(game, m.module->game, 6)         ? "made for another game"
+                      : fp != state_core_fingerprint(m)              ? "made with another lift of the game (states belong to one core)"
+                                                                     : nullptr;
+    if (why) {
+        std::fprintf(stderr, "beyblade-gc: load state refused (%s): %s\n", why, path.c_str());
+        return false;
+    }
+    m.eop.sync();
+    m.eop.wait_executed();
+    state_fields(m, io);
+    if (!io.ok || io.pos != buf.size()) m.loud_stop("save state truncated or malformed while loading", u32(io.pos));
+    m.module->restore(&m.cpu);
+    use_core_gx(m, m.active_core);
+    // The renderer's draw-done and token reports only count on; everything published so far has been raised.
+    m.eop.take_tokens();
+    m.eop.host_tokens.clear();
+    m.pe_finish_seen = m.eop.finish_done.load();
+    m.det_fin_raised = m.eop.fin_req;
+    m.eop.reload_registers();
+    g_pace_reset = true;
+    std::fprintf(stderr, "beyblade-gc: state loaded, field %llu: %s\n", (unsigned long long)m.fields, path.c_str());
+    return true;
+}
+
+// Window keys (renderer thread: only the request is recorded). F5 saves, F7 loads the newest state.
+void state_hotkey(void*, int key, int) {
+    constexpr int kF5 = 0x4000003E, kF7 = 0x40000040; // SDL keycodes
+    if (key == kF5) g_state_save = true;
+    if (key == kF7) g_state_load = true;
+}
+
 // --------------------------------------------------------------- setup
 void ensure_dir(const std::string& path) {
     if (path.empty()) return;
     std::string cur;
     for (char c : path) {
         cur += c;
-        if (c == '/' && cur.size() > 1) mkdir(cur.substr(0, cur.size() - 1).c_str(), 0777);
+        if (c == '/' && cur.size() > 1) bey_mkdir(cur.substr(0, cur.size() - 1).c_str());
     }
-    mkdir(path.c_str(), 0777);
+    bey_mkdir(path.c_str());
 }
 
 bool card_load(Machine& m, const std::string& path) {
@@ -2722,6 +3769,7 @@ bool card_load(Machine& m, const std::string& path) {
     return true;
 }
 
+#if !defined(_WIN32) && !defined(__ANDROID__)
 // ------------------------------------------------------------ huge pages
 // From the Nimbus host (hugetext / hugeram). The core's code is ~150 MiB, far
 // beyond what 4 KiB iTLB entries cover, so the CPU thread would pay
@@ -2831,6 +3879,10 @@ void hugeram(u8* ram, size_t len) {
 // itself (its SMT sibling stays free), and the renderer's worker threads
 // (sagas-*) run on the efficiency cores, so the guest CPU keeps its top clock.
 // Placement is read from sysfs; a CPU with one class of core is left alone.
+// Each game holds its physical core with a lock file in /dev/shm for its whole
+// life (the kernel lets go when the process ends), so a second game started
+// beside it takes the next fastest free core: two games pinned to one core ran
+// at half speed each (laptop, cpus 1-4 all 4.8 GHz, every game chose cpu 1).
 struct Placement {
     bool active = false;
     cpu_set_t main_set, worker_set;
@@ -2899,16 +3951,33 @@ Placement plan_placement() {
     for (int c : atom) if (c < n) atom_top = std::max(atom_top, khz[c]);
     for (int c : atom) if (c < n && khz[c] * 4 >= atom_top * 3) eff.push_back(c);
     if (eff.empty() || perf.empty()) return p; // one class of core: leave the scheduler alone
-    int best = perf[0];
-    for (int c : perf) if (khz[c] > khz[best]) best = c;
+    std::vector<int> order;
+    for (int c : perf) if (c < n) order.push_back(c);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return khz[a] > khz[b]; });
+    int best = -1;
+    for (int c : order) {
+        const std::vector<int> sib = cpu_siblings(c);
+        const int core = sib.empty() ? c : *std::min_element(sib.begin(), sib.end());
+        char lock[64];
+        std::snprintf(lock, sizeof lock, "/dev/shm/nimbus-gc-core%d.lock", core);
+        const int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (fd < 0) continue;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) { best = c; break; }   // (fd stays open: the core is held until exit)
+        close(fd);
+    }
     CPU_ZERO(&p.main_set);
     CPU_ZERO(&p.worker_set);
-    CPU_SET(best, &p.main_set);
+    if (best >= 0) {
+        CPU_SET(best, &p.main_set);
+    } else {
+        for (int c : order) CPU_SET(c, &p.main_set);
+        std::fprintf(stderr, "beyblade-gc: every performance core is held by another game: the CPU thread is not pinned\n");
+    }
     for (int c : eff) CPU_SET(c, &p.worker_set);
     p.active = true;
-    std::fprintf(stderr, "beyblade-gc: CPU thread on cpu %d (%u MHz, sibling kept free), %zu renderer cores\n", best,
-                 khz[best] / 1000, eff.size());
-    (void)cpu_siblings;
+    if (best >= 0)
+        std::fprintf(stderr, "beyblade-gc: CPU thread on cpu %d (%u MHz, sibling kept free), %zu renderer cores\n", best,
+                     khz[best] / 1000, eff.size());
     return p;
 }
 // Place the main thread once and each renderer worker as it appears.
@@ -2931,19 +4000,511 @@ void apply_placement(Placement& p) {
     closedir(d);
 }
 
+#else
+// Windows and Android: no huge-page remapping of the core's code and no core placement.
+void hugetext(uintptr_t) {}
+void hugeram(u8*, size_t) {}
+struct Placement { bool active = false; };
+Placement plan_placement() { return {}; }
+void apply_placement(Placement&) {}
+#endif
+
 // ------------------------------------------------------------ cores
+#if defined(__ANDROID__)
+void* android_load_core(const std::string& path) {
+    const int in = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in < 0) return nullptr;
+    struct stat st{};
+    fstat(in, &st);
+    const int mem = memfd_create("bey-core", MFD_CLOEXEC);
+    off_t off = 0;
+    bool ok = mem >= 0 && ftruncate(mem, st.st_size) == 0;
+    while (ok && off < st.st_size) {
+        const ssize_t n = sendfile(mem, in, &off, size_t(st.st_size - off));
+        if (n <= 0) ok = false;
+    }
+    close(in);
+    if (!ok) { if (mem >= 0) close(mem); return nullptr; }
+    android_dlextinfo ext{};
+    ext.flags = ANDROID_DLEXT_USE_LIBRARY_FD;
+    ext.library_fd = mem;
+    void* lib = android_dlopen_ext(path.c_str(), RTLD_NOW | RTLD_LOCAL, &ext);
+    close(mem);   // (the mapping keeps the memory)
+    return lib;
+}
+#endif
+
 Core load_core(const std::string& path, const std::string& prefix = "") {
     Core c;
     c.path = path;
     c.prefix = prefix;
+#if defined(__ANDROID__)
+    c.lib = android_load_core(path);
+#else
     c.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!c.lib) die(std::string("cannot load lifted core: ") + dlerror());
-    c.module = sym<const NimbusModule* (*)()>(c.lib, (prefix + "nimbus_get_module").c_str())();
+#ifdef _WIN32
+    // Some Windows core builds export an absent optional function at an address outside their own image (the PE
+    // form of an unresolved weak symbol); a call to it jumps into nothing. Refuse such a DLL by name.
+    {
+        const auto* b = static_cast<const unsigned char*>(c.lib);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(b + reinterpret_cast<const IMAGE_DOS_HEADER*>(b)->e_lfanew);
+        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        const DWORD image = nt->OptionalHeader.SizeOfImage;
+        if (dir.VirtualAddress && dir.Size) {
+            const auto* ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(b + dir.VirtualAddress);
+            const auto* fn = reinterpret_cast<const DWORD*>(b + ex->AddressOfFunctions);
+            const auto* names = reinterpret_cast<const DWORD*>(b + ex->AddressOfNames);
+            const auto* ords = reinterpret_cast<const WORD*>(b + ex->AddressOfNameOrdinals);
+            for (DWORD i = 0; i < ex->NumberOfNames; ++i)
+                if (fn[ords[i]] >= image)
+                    die(std::string("this core DLL exports ") + reinterpret_cast<const char*>(b + names[i]) +
+                        " outside its own image, so the game would crash when it calls it; use a core built with that "
+                        "function present (for the Nimbus 2.4 Windows cores: the released relinks): " + path);
+        }
+    }
+#endif
+    // Kit 07 cores export nimbus_get_module; the Nimbus 2.4 GameCube cores export the same descriptor
+    // (layout 3) as staticrecomp_get_module.
+    using GetModule = const NimbusModule* (*)();
+    auto get = reinterpret_cast<GetModule>(dlsym(c.lib, (prefix + "nimbus_get_module").c_str()));
+    if (!get) get = reinterpret_cast<GetModule>(dlsym(c.lib, (prefix + "staticrecomp_get_module").c_str()));
+    if (!get) die("lifted core exports no module descriptor (nimbus_get_module / staticrecomp_get_module): " + path);
+    c.module = get();
+    if (c.module)
+        std::fprintf(stderr, "beyblade-gc: core %s: module %.8s, versions %u/%u, state %u bytes\n", path.c_str(),
+                     c.module->game, c.module->module_version, c.module->state_version, c.module->state_bytes);
     if (!c.module || c.module->module_version != 3 || c.module->state_version != 4 ||
         c.module->state_bytes != u32(offsetof(NimbusCPU, ram_write_counter)) || !c.module->execute || !c.module->restore)
         die("lifted core module descriptor does not match the pinned Kit 07 ABI (version 3/4, this state size): " + path);
     return c;
 }
+
+// ------------------------------------------------------------- fastmem
+// Nimbus 2.4 GameCube cores ("inc-opt7" and later) address guest memory as
+// one load or store at sagas_fastmem_base + guest address. Guest RAM is mapped
+// there (physical, cached and uncached views) together with the 32 MiB VMEM
+// window; everything else in the 4 GiB window is left unmapped, so an access to
+// a device register or the gather pipe faults. The SIGSEGV handler below
+// decodes the faulting instruction (the handful of forms those cores emit:
+// movbe 16/32/64 load and store, movzx 8/16 load, byte store, and the plain
+// mov(+bswap) forms of the x86-64-v2 base cores), completes it through the
+// core's own slow path, and continues after it. A fault it does not recognise
+// falls back to the core's exception table (self-relative int32 pairs), and
+// anything else crashes as before. Adapted from the Nimbus 2.4 host's fastmem
+// (same owner); Linux and Windows x86-64, other platforms stop loudly. On Windows the window is
+// placeholder reservations with section views and the faults arrive in a vectored exception handler.
+namespace fm {
+uintptr_t base = 0;
+NimbusCPU* cpu = nullptr;
+std::vector<std::pair<uintptr_t, uintptr_t>> fixups;   // faulting instruction -> resume address
+struct Range { uintptr_t lo, hi; };
+Range text[16];
+int ntext = 0;
+uintptr_t core_base = 0;   // where the core is loaded: crash reports give code addresses relative to it
+u64 (*rd64)(NimbusCPU*, u32) = nullptr;
+u32 (*rd32)(NimbusCPU*, u32) = nullptr;
+u16 (*rd16)(NimbusCPU*, u32) = nullptr;
+u8 (*rd8)(NimbusCPU*, u32) = nullptr;
+void (*wr64)(NimbusCPU*, u32, u64) = nullptr;
+void (*wr32)(NimbusCPU*, u32, u32) = nullptr;
+void (*wr16)(NimbusCPU*, u32, u16) = nullptr;
+void (*wr8)(NimbusCPU*, u32, u8) = nullptr;
+u8* gp_buf = nullptr;
+u32* gp_n = nullptr;
+int* gp_direct = nullptr;
+u32 gp_cap = 0;
+volatile unsigned long long faults = 0, emulated = 0;
+
+#ifndef _WIN32
+int text_cb(struct dl_phdr_info* info, size_t, void* data) {
+    if (info->dlpi_addr != reinterpret_cast<uintptr_t>(data)) return 0;
+    for (int i = 0; i < info->dlpi_phnum && ntext < 16; ++i) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
+            text[ntext].lo = info->dlpi_addr + ph->p_vaddr;
+            text[ntext].hi = text[ntext].lo + ph->p_memsz;
+            ++ntext;
+        }
+    }
+    return 1;
+}
+#endif
+bool in_core_text(uintptr_t pc) {
+    for (int i = 0; i < ntext; ++i)
+        if (pc - text[i].lo < text[i].hi - text[i].lo) return true;
+    return false;
+}
+
+#if defined(__aarch64__) && defined(__linux__)
+// arm64 cores resume every faulting guest access at the address their exception table gives; nothing is decoded here.
+using Ctx = ucontext_t;
+using greg_t = unsigned long long;
+greg_t& rip(Ctx* uc) { return reinterpret_cast<greg_t&>(uc->uc_mcontext.pc); }
+// A guest access the exception table does not list (BOLT moves code away from its entries; a core's hot loops can
+// have none): one plain A64 load or store of 1 to 8 bytes, completed through the core's slow path and stepped over.
+// A load leaves the bytes in memory order, as a load from guest RAM would (the core swaps after); a store's register
+// holds them in memory order too. Writeback and pair forms are not core fastmem accesses: false.
+bool emulate(Ctx* uc, uintptr_t at) {
+    const u32 insn = *reinterpret_cast<const u32*>(uintptr_t(rip(uc)));
+    if (((insn >> 27) & 7) != 7 || ((insn >> 26) & 1)) return false; // load/store, general registers
+    const u32 form = (insn >> 24) & 3, mid = (insn >> 10) & 3, bit21 = (insn >> 21) & 1;
+    const bool uimm = form == 1, regoff = form == 0 && bit21 && mid == 2, unscaled = form == 0 && !bit21 && mid == 0;
+    if (!uimm && !regoff && !unscaled) return false;
+    const unsigned size = insn >> 30, opc = (insn >> 22) & 3, rt = insn & 31, n = 1u << size, bits = 8 * n;
+    if ((opc == 2 && size == 3) || (opc == 3 && size >= 2)) return false; // prefetch, unallocated
+    const u32 addr = u32(at - base);
+    auto& x = uc->uc_mcontext.regs;
+    auto swap = [n](u64 v) -> u64 {
+        return n == 8 ? __builtin_bswap64(v) : n == 4 ? u64(__builtin_bswap32(u32(v))) : n == 2 ? u64(__builtin_bswap16(u16(v))) : u64(u8(v));
+    };
+    if (opc == 0) { // store: the guest value is the register's bytes in memory order
+        const u64 v = swap(rt == 31 ? 0 : u64(x[rt]));
+        if ((addr & 0x0FFFF000u) == 0x0C008000u && gp_direct && *gp_direct && gp_n && *gp_n + n <= gp_cap) {
+            for (unsigned i = 0; i < n; ++i) gp_buf[*gp_n + i] = u8(v >> (8 * (n - 1 - i))); // gather pipe
+            *gp_n += n;
+        } else if (n == 1) wr8(cpu, addr, u8(v));
+        else if (n == 2) wr16(cpu, addr, u16(v));
+        else if (n == 4) wr32(cpu, addr, u32(v));
+        else wr64(cpu, addr, v);
+    } else {
+        const u64 g = n == 8 ? rd64(cpu, addr) : n == 4 ? u64(rd32(cpu, addr)) : n == 2 ? u64(rd16(cpu, addr)) : u64(rd8(cpu, addr));
+        u64 r = swap(g);
+        if (opc == 2) r = u64(int64_t(r << (64 - bits)) >> (64 - bits));                 // LDRS to 64 bits
+        else if (opc == 3) r = u64(u32(int32_t(u32(r) << (32 - bits)) >> (32 - bits)));  // LDRS to 32 bits
+        if (rt != 31) x[rt] = r;
+    }
+    rip(uc) += 4;
+    ++emulated;
+    return true;
+}
+bool guest_fault(Ctx* uc, uintptr_t at) {
+    if (at - base >= (1ull << 32)) return false;
+    const uintptr_t pc = uintptr_t(rip(uc));
+    auto it = std::lower_bound(fixups.begin(), fixups.end(), std::make_pair(pc, uintptr_t(0)));
+    if (it != fixups.end() && it->first == pc) {
+        rip(uc) = greg_t(it->second);
+        ++faults;
+        return true;
+    }
+    if (rd32 && in_core_text(pc) && emulate(uc, at)) { ++faults; return true; }
+    return false;
+}
+// One line in the log before a crash the fault handler does not resume: what was touched and by which code
+// (async-signal-safe: no allocation, one write).
+void report_fault(uintptr_t at, uintptr_t pc) {
+    char b[200];
+    size_t n = 0;
+    auto put = [&](const char* t) { while (*t && n < sizeof b - 1) b[n++] = *t++; };
+    auto hex = [&](uintptr_t v) {
+        char t[19] = "0x";
+        int d = 1;
+        for (uintptr_t w = v; w >>= 4;) ++d;
+        for (int i = d; i-- > 0; v >>= 4) t[2 + i] = "0123456789abcdef"[v & 15];
+        t[2 + d] = 0;
+        put(t);
+    };
+    put("crash: memory fault at "); hex(at);
+    if (at - base < (1ull << 32)) { put(" (guest address "); hex(at - base); put(", an access neither the core's exception table nor the decoder knows)"); }
+    put(" by code at "); hex(pc);
+    if (in_core_text(pc) && core_base) { put(" (core + "); hex(pc - core_base); put(")"); }
+    b[n++] = '\n';
+    (void)!write(2, b, n);
+}
+void on_segv(int sig, siginfo_t* si, void* ucv) {
+    if (guest_fault(static_cast<ucontext_t*>(ucv), uintptr_t(si->si_addr))) return;
+    report_fault(uintptr_t(si->si_addr), uintptr_t(rip(static_cast<ucontext_t*>(ucv))));
+    signal(sig, SIG_DFL); // not a guest access: crash as before
+}
+#endif
+#if defined(__x86_64__) && (defined(__linux__) || defined(_WIN32))
+#ifdef _WIN32
+using Ctx = CONTEXT; // the faulting thread's registers, from the vectored exception handler
+using greg_t = DWORD64;
+greg_t& reg(Ctx* c, int n) {
+    static DWORD64 CONTEXT::* const r[16] = {&CONTEXT::Rax, &CONTEXT::Rcx, &CONTEXT::Rdx, &CONTEXT::Rbx,
+                                             &CONTEXT::Rsp, &CONTEXT::Rbp, &CONTEXT::Rsi, &CONTEXT::Rdi,
+                                             &CONTEXT::R8,  &CONTEXT::R9,  &CONTEXT::R10, &CONTEXT::R11,
+                                             &CONTEXT::R12, &CONTEXT::R13, &CONTEXT::R14, &CONTEXT::R15};
+    return c->*r[n];
+}
+greg_t& rip(Ctx* c) { return c->Rip; }
+#else
+using Ctx = ucontext_t; // the faulting thread's registers, from the SIGSEGV handler
+const int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                       REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+greg_t& reg(Ctx* uc, int n) { return uc->uc_mcontext.gregs[kGreg[n]]; }
+greg_t& rip(Ctx* uc) { return uc->uc_mcontext.gregs[REG_RIP]; }
+#endif
+
+// Completes one faulting guest access. Returns false for anything that is not one.
+bool emulate(Ctx* uc) {
+    const u8* p = reinterpret_cast<const u8*>(rip(uc));
+    const uintptr_t pc0 = uintptr_t(p);
+    bool opsz16 = false;
+    int rex = 0;
+    if (*p == 0x66) { opsz16 = true; ++p; }
+    if ((*p & 0xF0) == 0x40) rex = *p++;
+    int kind; // 1 movbe load, 2 movbe store, 3 movzbl, 4 movzwl, 5 movb store, 6 mov load + bswap, 7 mov store
+    if (p[0] == 0x0F && p[1] == 0x38 && p[2] == 0xF0) { kind = 1; p += 3; }
+    else if (p[0] == 0x0F && p[1] == 0x38 && p[2] == 0xF1) { kind = 2; p += 3; }
+    else if (p[0] == 0x0F && p[1] == 0xB6) { kind = 3; p += 2; }
+    else if (p[0] == 0x0F && p[1] == 0xB7) { kind = 4; p += 2; }
+    else if (p[0] == 0x88) { kind = 5; p += 1; }
+    else if (p[0] == 0x8B && !opsz16 && in_core_text(pc0)) { kind = 6; p += 1; }
+    else if (p[0] == 0x89 && in_core_text(pc0)) { kind = 7; p += 1; }
+    else return false;
+    const u8 modrm = *p++;
+    const int mod = modrm >> 6, r = ((modrm >> 3) & 7) | (rex & 4 ? 8 : 0);
+    const int rm = modrm & 7;
+    if (mod == 3) return false;
+    u64 ea;
+    if (rm == 4) { // SIB
+        const u8 sib = *p++;
+        const int scale = 1 << (sib >> 6), idx = ((sib >> 3) & 7) | (rex & 2 ? 8 : 0), b = (sib & 7) | (rex & 1 ? 8 : 0);
+        ea = idx == 4 ? 0 : u64(reg(uc, idx)) * u64(scale);
+        if ((sib & 7) == 5 && mod == 0) { ea += u64(s64(*reinterpret_cast<const int32_t*>(p))); p += 4; }
+        else ea += u64(reg(uc, b));
+    } else {
+        if (rm == 5 && mod == 0) return false; // rip-relative: never a guest access
+        ea = u64(reg(uc, rm | (rex & 1 ? 8 : 0)));
+    }
+    if (mod == 1) { ea += u64(s64(*reinterpret_cast<const int8_t*>(p))); p += 1; }
+    else if (mod == 2) { ea += u64(s64(*reinterpret_cast<const int32_t*>(p))); p += 4; }
+    if (ea - base >= (1ull << 32)) return false;
+    const u32 addr = u32(ea - base);
+    const bool w64 = (rex & 8) != 0;
+    greg_t& dst = reg(uc, r);
+    switch (kind) {
+    case 1: // movbe load: the register gets the guest (big-endian) value
+        if (w64) dst = greg_t(rd64(cpu, addr));
+        else if (opsz16) dst = (dst & ~greg_t(0xFFFF)) | greg_t(rd16(cpu, addr));
+        else dst = greg_t(u64(rd32(cpu, addr)));
+        break;
+    case 6: { // base-core load: "mov mem, r" then "bswap r", nothing in between
+        const u8 want_rex = u8(0x40 | (w64 ? 8 : 0) | (r >= 8 ? 1 : 0));
+        if (want_rex != 0x40) { if (*p != want_rex) return false; ++p; }
+        if (p[0] != 0x0F || p[1] != u8(0xC8 + (r & 7))) return false;
+        p += 2;
+        dst = w64 ? greg_t(rd64(cpu, addr)) : greg_t(u64(rd32(cpu, addr)));
+        break;
+    }
+    case 3: dst = greg_t(u64(rd8(cpu, addr))); break;
+    case 4: dst = greg_t(u64(__builtin_bswap16(rd16(cpu, addr)))); break; // raw bytes; the core swaps after
+    default: { // stores
+        u64 v = u64(dst);
+        if (kind == 5 && !rex && r >= 4) v = u64(reg(uc, r - 4)) >> 8; // ah..bh
+        const unsigned n = kind == 5 ? 1 : w64 ? 8 : opsz16 ? 2 : 4;
+        if (kind == 7) // the register holds the big-endian bytes
+            v = n == 8 ? __builtin_bswap64(v) : n == 4 ? u64(__builtin_bswap32(u32(v))) : u64(__builtin_bswap16(u16(v)));
+        if ((addr & 0x0FFFF000u) == 0x0C008000u && gp_direct && *gp_direct && gp_n && *gp_n + n <= gp_cap) {
+            for (unsigned i = 0; i < n; ++i) gp_buf[*gp_n + i] = u8(v >> (8 * (n - 1 - i))); // gather pipe
+            *gp_n += n;
+        } else if (n == 1) wr8(cpu, addr, u8(v));
+        else if (n == 2) wr16(cpu, addr, u16(v));
+        else if (n == 4) wr32(cpu, addr, u32(v));
+        else wr64(cpu, addr, v);
+    }
+    }
+    rip(uc) = greg_t(uintptr_t(p));
+    ++emulated;
+    return true;
+}
+
+// A fault at a guest address: the access completed, or execution resumed where the core's exception table says.
+// False: not a guest access.
+bool guest_fault(Ctx* uc, uintptr_t at) {
+    if (at - base >= (1ull << 32)) return false;
+    if (rd32 && emulate(uc)) { ++faults; return true; }
+    const uintptr_t pc = uintptr_t(rip(uc));
+    auto it = std::lower_bound(fixups.begin(), fixups.end(), std::make_pair(pc, uintptr_t(0)));
+    if (it == fixups.end() || it->first != pc) return false;
+    rip(uc) = greg_t(it->second);
+    ++faults;
+    return true;
+}
+#ifdef _WIN32
+LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t at = uintptr_t(r->ExceptionInformation[1]);
+    if (guest_fault(e->ContextRecord, at)) return EXCEPTION_CONTINUE_EXECUTION;
+    // Not resumed: one line in the log before the crash (read 0, write 1, execute 8; code relative to the core).
+    const CONTEXT* c = e->ContextRecord;
+    const uintptr_t pc = uintptr_t(c->Rip), ret = c->Rsp ? *reinterpret_cast<const uintptr_t*>(c->Rsp) : 0;
+    auto rel = [](uintptr_t a) { return core_base && in_core_text(a) ? a - core_base : 0; };
+    std::fprintf(stderr, "crash: access violation (op %llu) at %p%s by code at %p (core + 0x%llx), [rsp] %p (core + 0x%llx)\n",
+                 (unsigned long long)r->ExceptionInformation[0], reinterpret_cast<void*>(at),
+                 at - base < (1ull << 32) ? " (guest window)" : "", reinterpret_cast<void*>(pc), (unsigned long long)rel(pc),
+                 reinterpret_cast<void*>(ret), (unsigned long long)rel(ret));
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+void on_segv(int sig, siginfo_t* si, void* ucv) {
+    if (guest_fault(static_cast<ucontext_t*>(ucv), uintptr_t(si->si_addr))) return;
+    signal(sig, SIG_DFL); // not a guest access: crash as before
+}
+#endif
+#endif
+
+template <typename T> T slow(void* lib, const char* name) {
+    void* s = dlsym(lib, (std::string("nimbus_ppc_") + name).c_str());
+    if (!s) s = dlsym(lib, name);
+    return reinterpret_cast<T>(s);
+}
+#ifndef _WIN32
+bool map_at(int fd, uintptr_t at, size_t size) {
+    return mmap(reinterpret_cast<void*>(at), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) ==
+           reinterpret_cast<void*>(at);
+}
+#else
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
+// The core's executable sections, from its PE headers (a module handle is the address it was loaded at).
+void pe_text(void* lib) {
+    const auto* at = static_cast<const u8*>(lib);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(at + reinterpret_cast<const IMAGE_DOS_HEADER*>(at)->e_lfanew);
+    const IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections && ntext < 16; ++i)
+        if (s[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+            text[ntext].lo = uintptr_t(at) + s[i].VirtualAddress;
+            text[ntext].hi = text[ntext].lo + s[i].Misc.VirtualSize;
+            ++ntext;
+        }
+}
+// The 4 GiB window is one placeholder reservation split at the region edges. Guest RAM (three views) and VMEM are
+// views of two page-file sections put into their pieces, and the core's fixed RAM window is one more view of the RAM
+// section. The other pieces stay reserved and inaccessible, so a device access faults into on_fault.
+// (VirtualAlloc2 and MapViewOfFile3: Windows 10 1803 and later.)
+void* map_windows(uintptr_t fixed_ram, u32 ram_size, std::string& error) {
+    using Alloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+    using View3 = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
+    HMODULE k = GetModuleHandleW(L"KernelBase.dll");
+    auto alloc2 = reinterpret_cast<Alloc2>(reinterpret_cast<void*>(GetProcAddress(k, "VirtualAlloc2")));
+    auto view3 = reinterpret_cast<View3>(reinterpret_cast<void*>(GetProcAddress(k, "MapViewOfFile3")));
+    if (!alloc2 || !view3) { error = "fastmem: this Windows has no placeholder mappings (Windows 10 1803 or later)"; return nullptr; }
+    HANDLE self = GetCurrentProcess();
+    if (alloc2(self, reinterpret_cast<void*>(base), size_t(1) << 32, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+               nullptr, 0) != reinterpret_cast<void*>(base)) {
+        error = "fastmem: cannot reserve the 4 GiB guest window"; return nullptr;
+    }
+    const u64 cut[] = {ram_size, kVmemBase, u64(kVmemBase) + kVmemSize, 0x80000000ull + ram_size, 0xC0000000ull,
+                       0xC0000000ull + ram_size};
+    u64 from = 0;
+    for (u64 to : cut) {
+        if (to <= from || !VirtualFree(reinterpret_cast<void*>(base + from), size_t(to - from), MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            error = "fastmem: cannot split the guest window"; return nullptr;
+        }
+        from = to;
+    }
+    HANDLE ram = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, ram_size, nullptr);
+    HANDLE vmem = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kVmemSize, nullptr);
+    if (!ram || !vmem) { error = "fastmem: cannot create the guest memory sections"; return nullptr; }
+    auto place = [&](HANDLE section, uintptr_t at, size_t size) {
+        return view3(section, self, reinterpret_cast<void*>(at), 0, size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0) ==
+               reinterpret_cast<void*>(at);
+    };
+    if (!place(ram, base, ram_size) || !place(ram, base + 0x80000000u, ram_size) || !place(ram, base + 0xC0000000u, ram_size) ||
+        !place(vmem, base + kVmemBase, kVmemSize)) {
+        error = "fastmem: cannot map guest memory"; return nullptr;
+    }
+    if (alloc2(self, reinterpret_cast<void*>(fixed_ram), ram_size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0) !=
+            reinterpret_cast<void*>(fixed_ram) ||
+        !place(ram, fixed_ram, ram_size)) {
+        error = "fastmem: cannot map the core's fixed RAM window"; return nullptr;
+    }
+    return reinterpret_cast<void*>(fixed_ram);
+}
+#endif
+
+// Sets up fastmem for a core that exports sagas_fastmem_base. Guest RAM ends up
+// shared between the fastmem views and the core's fixed RAM window (returned).
+u8* setup(void* lib, NimbusCPU* c, uintptr_t fixed_ram, u32 ram_size, std::string& error) {
+#if !((defined(__x86_64__) || defined(__aarch64__)) && (defined(__linux__) || defined(_WIN32)))
+    (void)lib; (void)c; (void)fixed_ram; (void)ram_size;
+    error = "this core needs fastmem, which this host implements on Linux x86-64 only so far";
+    return nullptr;
+#else
+    base = uintptr_t(*reinterpret_cast<const u64*>(dlsym(lib, "sagas_fastmem_base")));
+    cpu = c;
+    using ExtFn = const int* (*)(const int**);
+    auto ext = reinterpret_cast<ExtFn>(dlsym(lib, "sagas_fastmem_extable"));
+    if (!ext) { error = "fastmem core without an exception table (sagas_fastmem_extable)"; return nullptr; }
+#ifdef _WIN32
+    core_base = reinterpret_cast<uintptr_t>(lib);
+    pe_text(lib);
+#else
+#if defined(__ANDROID__)   // (bionic has no dlinfo: the module that holds one of the core's symbols)
+    Dl_info di{};
+    if (dladdr(dlsym(lib, "sagas_fastmem_base"), &di) && di.dli_fbase) {
+        core_base = reinterpret_cast<uintptr_t>(di.dli_fbase);
+        dl_iterate_phdr(text_cb, di.dli_fbase);
+    }
+#else
+    struct link_map* lm = nullptr;
+    if (dlinfo(lib, RTLD_DI_LINKMAP, &lm) == 0 && lm) dl_iterate_phdr(text_cb, reinterpret_cast<void*>(lm->l_addr));
+#endif
+#endif
+    rd64 = slow<decltype(rd64)>(lib, "mem_read64_slow"); rd32 = slow<decltype(rd32)>(lib, "mem_read32_slow");
+    rd16 = slow<decltype(rd16)>(lib, "mem_read16_slow"); rd8 = slow<decltype(rd8)>(lib, "mem_read8_slow");
+    wr64 = slow<decltype(wr64)>(lib, "mem_write64_slow"); wr32 = slow<decltype(wr32)>(lib, "mem_write32_slow");
+    wr16 = slow<decltype(wr16)>(lib, "mem_write16_slow"); wr8 = slow<decltype(wr8)>(lib, "mem_write8_slow");
+    if (!(rd64 && rd32 && rd16 && rd8 && wr64 && wr32 && wr16 && wr8)) rd32 = nullptr; // exception table only
+#ifdef _WIN32
+    void* want = map_windows(fixed_ram, ram_size, error);
+    if (!want) return nullptr;
+#else
+    if (mmap(reinterpret_cast<void*>(base), 1ull << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+             -1, 0) != reinterpret_cast<void*>(base)) {
+        error = "fastmem: cannot reserve the 4 GiB guest window"; return nullptr;
+    }
+    const int rfd = memfd_create("bey-ram", MFD_CLOEXEC), vfd = memfd_create("bey-vmem", MFD_CLOEXEC);
+    if (rfd < 0 || vfd < 0 || ftruncate(rfd, ram_size) || ftruncate(vfd, kVmemSize)) { error = "fastmem: memfd"; return nullptr; }
+    if (!map_at(rfd, base, ram_size) || !map_at(rfd, base + 0x80000000u, ram_size) ||
+        !map_at(rfd, base + 0xC0000000u, ram_size) || !map_at(vfd, base + kVmemBase, kVmemSize)) {
+        error = "fastmem: cannot map guest memory"; return nullptr;
+    }
+    void* want = reinterpret_cast<void*>(fixed_ram);
+    if (mmap(want, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, rfd, 0) != want) {
+        error = "fastmem: cannot map the core's fixed RAM window"; return nullptr;
+    }
+#endif
+    const int* end = nullptr;
+    const int* e = ext(&end);
+    const size_t n = size_t(end - e) / 2;
+    fixups.reserve(n);
+    for (size_t i = 0; i < n; ++i)
+        fixups.emplace_back(uintptr_t(&e[2 * i]) + intptr_t(e[2 * i]), uintptr_t(&e[2 * i + 1]) + intptr_t(e[2 * i + 1]));
+    std::sort(fixups.begin(), fixups.end());
+#ifdef _WIN32
+    if (!AddVectoredExceptionHandler(1, on_fault)) { error = "fastmem: cannot install the fault handler"; return nullptr; }
+#else
+#if defined(__ANDROID__)
+    // Android delivers the fault on the thread's alternate stack, which is small, and the slow path a fault resumes into
+    // can be deep: give the CPU thread a large one.
+    { static u8 fault_stack[1 << 20]; stack_t ss{}; ss.ss_sp = fault_stack; ss.ss_size = sizeof fault_stack; sigaltstack(&ss, nullptr); }
+#endif
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+#if defined(__ANDROID__)
+    sa.sa_flags |= SA_ONSTACK;
+#endif
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, nullptr)) { error = "fastmem: sigaction"; return nullptr; }
+#endif
+    std::fprintf(stderr, "beyblade-gc: fastmem: guest memory at %p, %zu guarded accesses%s\n", reinterpret_cast<void*>(base), n,
+                 rd32 ? ", decode-and-emulate on" : "");
+    return static_cast<u8*>(want);
+#endif
+}
+} // namespace fm
 
 // Settings every core needs, whatever module it holds.
 void wire_core_common(Machine& m, Core& c) {
@@ -2968,8 +4529,8 @@ void wire_core_gx(Machine& m, Core& c) {
         return;
     }
     c.has_gx = true;
-    auto cs = reinterpret_cast<bey::NimbusGxStream**>(csym(c, "nimbus_gx_stream"));
-    auto ct = reinterpret_cast<const bey::NimbusGxApi**>(csym(c, "nimbus_gx_table"));
+    auto cs = reinterpret_cast<tnrp::NimbusGxStream**>(csym(c, "nimbus_gx_stream"));
+    auto ct = reinterpret_cast<const tnrp::NimbusGxApi**>(csym(c, "nimbus_gx_table"));
     auto lift_slot = reinterpret_cast<void (**)(int)>(csym(c, "nimbus_gx_lift"));
     int* gp_direct = reinterpret_cast<int*>(csym(c, "sagas_gp_direct"));
     const unsigned* cap = reinterpret_cast<const unsigned*>(csym(c, "sagas_gp_cap"));
@@ -2991,7 +4552,8 @@ void wire_core_gx(Machine& m, Core& c) {
     if (auto cur = reinterpret_cast<const volatile u32**>(csym(c, "nimbus_gx_curthread")))
         *cur = reinterpret_cast<const volatile u32*>(m.ram + 0xE4);
     *lift_slot = &host_gx_lift;
-    *gp_direct = 1; // GX writes go through the core's gather-pipe buffer -> typed records
+    c.gp_direct = gp_direct;
+    *gp_direct = m.gp_linked ? 1 : 0; // linked: the core's gather-pipe buffer -> typed records; else recording
 }
 
 // Make core `next` the owner of the gather state: its copy takes the
@@ -3045,16 +4607,20 @@ size_t core_for_pc(Machine& m, u32 pc) {
                 return false;
             };
             if (here) {
+                // A module the game links at more than one address (Harvest Moon's wlp1 moves with the heap) has one
+                // lifted core per address: the one lifted for where it is linked now runs.
+                const Core* other = nullptr;
                 for (size_t k = 1; k < m.cores.size(); ++k) {
                     const Core& c = m.cores[k];
                     if (c.rel_id != id) continue;
-                    if (c.rel_base != mod || (c.rel_bss && !has_section_at(c.rel_bss))) {
-                        char buf[200];
-                        std::snprintf(buf, sizeof buf, "REL module %u is linked at %08x, its core was lifted for %08x (bss %08x)",
-                                      id, mod, c.rel_base, c.rel_bss);
-                        m.loud_stop(buf, pc);
-                    }
-                    return k;
+                    if (c.rel_base == mod && (!c.rel_bss || has_section_at(c.rel_bss))) return k;
+                    other = &c;
+                }
+                if (other) {
+                    char buf[200];
+                    std::snprintf(buf, sizeof buf, "REL module %u is linked at %08x, its core was lifted for %08x (bss %08x)",
+                                  id, mod, other->rel_base, other->rel_bss);
+                    m.loud_stop(buf, pc);
                 }
                 char buf[120];
                 std::snprintf(buf, sizeof buf, "REL module %u (linked at %08x) has no lifted core", id, mod);
@@ -3067,6 +4633,45 @@ size_t core_for_pc(Machine& m, u32 pc) {
 }
 
 } // namespace
+
+// ------------------------------------------------- the 2.4 core bridge
+// Nimbus 2.4 cores with matched C ("strands"): the host loop runs on the
+// core's own fibers (sagas_bridge_run), so a matched C function that calls
+// guest code runs in place. When the cycle budget runs out deep inside matched
+// C, the core calls host_service instead of returning: it charges the cycles
+// used so far, gives the core a new budget, flushes the typed GX records and
+// takes due device events. It returns 0 when the loop itself is needed (an
+// interrupt the guest can take, quit), and the core then returns as usual.
+// Adapted from the Nimbus 2.4 GameCube host (same owner).
+s64 g_slice_budget = 0;            // the budget the running slice was given (refreshed by host_service)
+unsigned g_service_streak = 0;     // services since the loop last ran; bounded so the loop gets its turn
+volatile int* g_irq_pending = nullptr; // the core's nimbus_irq_pending (stage EE cores), or null
+std::function<void()> g_run_loop;
+
+void publish_irq(Machine& m) {
+    if (g_irq_pending) *g_irq_pending = ((m.pi_cause & m.pi_mask) != 0 || m.dec_pending) ? 1 : 0;
+}
+
+int host_service(NimbusCPU* c) {
+    Machine& m = *g_machine;
+    if (++g_service_streak > 64) return 0;
+    const s64 used = g_slice_budget - c->downcount;
+    if (used > 0) m.now += u64(used);
+    m.cpu.timebase = m.tb_base + m.now / kTbRatio;
+    gx_flush(m);
+    if (m.now >= m.next_event_at()) fire_events(m);
+    pe_poll(m);
+    cp_update_irq(m);
+    publish_irq(m);
+    const u64 nxt = m.next_event_at();
+    g_slice_budget = s64(std::max<u64>(1, std::min<u64>(nxt > m.now ? nxt - m.now : 1, kSliceCycles)));
+    c->downcount = g_slice_budget;
+    if (m.quit) return 0;
+    if ((c->msr & kMsrEE) && ((m.pi_cause & m.pi_mask) || m.dec_pending)) return 0;
+    return 1;
+}
+
+void strand_body() { g_run_loop(); }
 
 int main(int argc, char** argv) {
     Options opt = parse_options(argc, argv);
@@ -3084,7 +4689,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "beyblade-gc: %s (%s) %s\n", m.disc.game_id().c_str(), m.disc.title().c_str(),
                  m.disc.is_disc() ? "disc image" : "bare DOL");
     if (m.disc.is_disc() && m.disc.game_id() != "GBTE70")
-        std::fprintf(stderr, "beyblade-gc: warning: disc id is %s, this port targets GBTE70\n",
+        std::fprintf(stderr, "beyblade-gc: warning: disc id is %s, this port runs GBTE70 (Beyblade VForce)\n",
                      m.disc.game_id().c_str());
 
     m.cores.push_back(load_core(opt.core));
@@ -3130,10 +4735,26 @@ int main(int argc, char** argv) {
     const u64* fixed_base = sym<const u64*>(m.core_lib, "sagas_fixed_ram_base");
     if (!m.cpu_init(&m.cpu)) die("nimbus_cpu_init failed");
     if (m.cpu.ram_size != kRamSize) die("lifted core reports an unexpected guest RAM size");
-    void* mapped = mmap(reinterpret_cast<void*>(uintptr_t(*fixed_base)), m.cpu.ram_size, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (mapped == MAP_FAILED || mapped != reinterpret_cast<void*>(uintptr_t(*fixed_base)))
-        die("cannot reserve the fixed guest-RAM window (another mapping is in the way)");
+    void* mapped = nullptr;
+    if (dlsym(m.core_lib, "sagas_fastmem_base")) { // a Nimbus 2.4 core: guest memory through fastmem
+        std::string fm_error;
+        mapped = fm::setup(m.core_lib, &m.cpu, uintptr_t(*fixed_base), m.cpu.ram_size, fm_error);
+        if (!mapped) die(fm_error);
+        m.vmem = reinterpret_cast<u8*>(fm::base + kVmemBase);
+    } else {
+#ifdef _WIN32
+        mapped = VirtualAlloc(reinterpret_cast<void*>(uintptr_t(*fixed_base)), m.cpu.ram_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (mapped != reinterpret_cast<void*>(uintptr_t(*fixed_base)))
+#else
+        mapped = mmap(reinterpret_cast<void*>(uintptr_t(*fixed_base)), m.cpu.ram_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped == MAP_FAILED || mapped != reinterpret_cast<void*>(uintptr_t(*fixed_base)))
+#endif
+            die("cannot reserve the fixed guest-RAM window (another mapping is in the way)");
+        m.vmem_owned.assign(kVmemSize, 0);
+        m.vmem = m.vmem_owned.data();
+    }
+    if (auto** vp = reinterpret_cast<u8**>(dlsym(m.core_lib, "sagas_vmem"))) *vp = m.vmem;
     std::free(m.cpu.ram);
     m.cpu.ram = static_cast<u8*>(mapped);
     m.ram = m.cpu.ram;
@@ -3144,6 +4765,12 @@ int main(int argc, char** argv) {
     // status-result bookkeeping on the fast path, the in-place PPCSync
     // handler, and the same fixed guest-RAM window.
     for (Core& c : m.cores) wire_core_common(m, c);
+    if (fm::base) { // the fastmem handler appends gather-pipe stores to the main core's buffer
+        fm::gp_buf = static_cast<u8*>(dlsym(m.core_lib, "sagas_gp_buf"));
+        fm::gp_n = static_cast<u32*>(dlsym(m.core_lib, "sagas_gp_n"));
+        fm::gp_direct = static_cast<int*>(dlsym(m.core_lib, "sagas_gp_direct"));
+        if (const unsigned* cap = static_cast<const unsigned*>(dlsym(m.core_lib, "sagas_gp_cap"))) fm::gp_cap = *cap;
+    }
     // The core's code onto 2 MiB pages, hottest code (the dispatcher) first.
     if (void* hot = dlsym(m.core_lib, "sagas_dispatch")) hugetext(uintptr_t(hot));
 
@@ -3184,6 +4811,82 @@ int main(int argc, char** argv) {
 
     // Memory card slot A.
     ensure_dir(opt.save_dir);
+    static bey::Lan lan;
+    if (opt.lan_host || opt.lan_join) {
+        if (opt.lan_host && opt.lan_join) die("--lan-host and --lan-join: choose one");
+        if (!opt.load_state.empty()) die("LAN play starts the game from power-on; --load-state cannot be used with it");
+        bey::LanIdentity id;
+        std::memcpy(id.game_id, m.disc.game_id().data(), std::min<size_t>(m.disc.game_id().size(), 6));
+        { // the disc: its header and file table (an image that rewrites file offsets is a different disc)
+            std::vector<uint8_t> head(0x440);
+            if (m.disc.is_disc()) m.disc.read_at(0, head.data(), head.size());
+            uint64_t h = bey::lan_fingerprint(head.data(), head.size());
+            for (const auto& f : m.disc.files()) {
+                h = bey::lan_fingerprint(f.name.data(), f.name.size(), h);
+                const u32 v[3] = {f.offset, f.length, f.is_dir ? 1u : 0u};
+                h = bey::lan_fingerprint(v, sizeof v, h);
+            }
+            if (!m.disc.is_disc()) h = bey::lan_file_fingerprint(opt.disc, h);
+            id.disc = h;
+        }
+        // Cross-platform identity (Linux x86-64, Windows x64, Android arm64):
+        // Compare logical core ABI/layout and host protocol/determinism version rather than OS-specific
+        // executable/library bytes; the 60-field main-RAM hash check verifies determinism on every pair.
+        {
+            uint64_t ch = bey::lan_fingerprint("bey-core-abi-v1", 15);
+            for (const Core& c : m.cores) {
+                const u32 meta[4] = {
+                    c.module ? c.module->module_version : 0u,
+                    c.module ? c.module->state_version : 0u,
+                    c.module ? c.module->state_bytes : 0u,
+                    c.has_gx ? 1u : 0u,
+                };
+                if (c.module) ch = bey::lan_fingerprint(c.module->game, sizeof(c.module->game), ch);
+                ch = bey::lan_fingerprint(meta, sizeof(meta), ch);
+            }
+            id.core = ch;
+        }
+        static constexpr const char kLanHostProto[] = "beyblade-gc-lan-v1";
+        id.host = bey::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
+        {
+            std::string o = opt.idle;
+            for (const auto& s : opt.rel_images) o += "|" + s;
+            for (const auto& s : opt.rel_cores) o += "|" + s.substr(0, s.find(':', s.find(':', s.find(':') + 1) + 1));
+            id.options = bey::lan_fingerprint(o.data(), o.size());
+        }
+        bey::LanConfig cfg;
+        cfg.host = opt.lan_host;
+        cfg.join_addr = opt.lan_addr;
+        cfg.port = uint16_t(opt.lan_port);
+        cfg.delay = opt.lan_delay;
+        cfg.name = opt.lan_name;
+        if (cfg.name.empty()) cfg.name = bey_host_name();
+        const std::string own_card = opt.mc_a.empty() ? (opt.save_dir + "/" + m.disc.game_id() + "-A.raw") : opt.mc_a;
+        std::vector<uint8_t> card;
+        if (cfg.host) { // the host's own card, as it is now (none yet: both start with a new card)
+            if (FILE* f = std::fopen(own_card.c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                card.resize(size_t(std::max(0L, std::ftell(f))));
+                std::fseek(f, 0, SEEK_SET);
+                if (std::fread(card.data(), 1, card.size(), f) != card.size()) card.clear();
+                std::fclose(f);
+            }
+        }
+        std::string why;
+        if (!lan.start(cfg, id, card, why)) die(why.c_str());
+        if (!cfg.host) { // the joiner plays on a session copy of the host's card; its own card is not touched
+            opt.mc_a = opt.save_dir + "/lan-session-" + m.disc.game_id() + "-A.raw";
+            std::remove(opt.mc_a.c_str());
+            if (!card.empty()) {
+                FILE* f = std::fopen(opt.mc_a.c_str(), "wb");
+                if (!f || std::fwrite(card.data(), 1, card.size(), f) != card.size()) die("LAN: cannot write the session memory card " + opt.mc_a);
+                std::fclose(f);
+            }
+            m.opt.mc_a = opt.mc_a;
+        }
+        m.lan = &lan;
+        m.lan_on = true;
+    }
     m.card_path = opt.mc_a.empty() ? (opt.save_dir + "/" + m.disc.game_id() + "-A.raw") : opt.mc_a;
     card_load(m, m.card_path);
     std::fprintf(stderr, "beyblade-gc: memory card A: %s (%zu KiB)\n", m.card_path.c_str(), m.card.size() / 1024);
@@ -3195,6 +4898,8 @@ int main(int argc, char** argv) {
     m.cpu.external_write32 = [](NimbusCPU*, u32, u32, u8) {};
     m.cpu.external_pointer = [](NimbusCPU*, u32 addr, u32 size) -> void* {
         Machine& mm = *g_machine;
+        if (mm.vmem && addr >= kVmemBase && u64(addr) + size <= u64(kVmemBase) + kVmemSize)
+            return mm.vmem + (addr - kVmemBase);
         if (addr >= kLcBase && u64(addr) + size <= u64(kLcBase) + kLcSize) return mm.lc.data() + (addr - kLcBase);
         return nullptr;
     };
@@ -3217,6 +4922,7 @@ int main(int argc, char** argv) {
     if (!m.eop.open(opt.eop, m.ram, kRamSize, opt.eop_dir))
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_input(live_input);
+    m.eop.set_hotkey(state_hotkey, nullptr); // F5 save state, F7 load the newest
 
     // Direct GX: every lifted core gets the renderer's typed stream and the
     // open-draw lift callback. No FIFO byte path exists in this host.
@@ -3235,6 +4941,8 @@ int main(int argc, char** argv) {
     m.schedule(EV_VI, kViHalfLineCycles);
     Placement placement = plan_placement();
     apply_placement(placement);
+    if (!opt.load_state.empty() && !load_state(m, opt.load_state))
+        die("--load-state: the state could not be loaded (see above)");
     const auto wall_start = std::chrono::steady_clock::now();
     u64 last_pc = 0;
     int same_pc_slices = 0;
@@ -3249,6 +4957,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto run_loop = [&]() {
     while (!m.quit) {
         if (m.eop.closed()) {
             m.quit = true;
@@ -3262,6 +4971,31 @@ int main(int argc, char** argv) {
                 m.stop_reason = "wall-clock limit";
                 break;
             }
+        }
+        // Save states, between two dispatches: F5 / F7 in the window, Save / Load in the F1 menu.
+        if (SagasControlsHead* ctl = m.eop.controls()) {
+            if (ctl->save_request) {
+                ctl->save_request = 0;
+                g_state_save = true;
+            }
+            if (ctl->load_request) {
+                ctl->load_request = 0;
+                g_state_load_path.assign(ctl->load_path, strnlen(ctl->load_path, sizeof ctl->load_path));
+                g_state_load = true;
+            }
+        }
+        if (m.lan_on && (g_state_save.load() || g_state_load.load())) {
+            g_state_save = false;
+            g_state_load = false;
+            g_state_load_path.clear();
+            std::fprintf(stderr, "beyblade-gc: LAN: save states are off while playing on the LAN\n");
+        }
+        if (g_state_save.exchange(false)) save_state(m);
+        if (g_state_load.exchange(false)) {
+            load_state(m, g_state_load_path);
+            g_state_load_path.clear();
+            last_pc = 0;
+            same_pc_slices = 0;
         }
         fire_events(m);
         if (m.quit) break;
@@ -3295,6 +5029,9 @@ int main(int argc, char** argv) {
         const u64 to_ev = nxt_ev > m.now ? nxt_ev - m.now : 0;
         const s64 budget = s64(std::min<u64>(to_ev, kSliceCycles));
         m.cpu.downcount = budget;
+        g_slice_budget = budget;
+        g_service_streak = 0;
+        publish_irq(m);
         const u64 before_pc = m.cpu.pc;
         for (u32 wp : watch_pcs)
             if (before_pc == wp && last_pc != wp)
@@ -3323,13 +5060,14 @@ int main(int argc, char** argv) {
             }
             die(buf);
         }
-        s64 consumed = budget - m.cpu.downcount;
+        s64 consumed = g_slice_budget - m.cpu.downcount;
         if (consumed < 1) consumed = 1;
         m.now += std::max<u64>(u64(consumed), m.slice_extra); // device stalls are part of the slice
         m.slice_extra = 0;
         m.cpu.timebase = m.tb_base + m.now / kTbRatio;        // timebase runs at CPU/12
         gx_flush(m);  // the slice's typed records reach the renderer
         pe_poll(m);
+        cp_update_irq(m); // a breakpoint the stream has now reached
         if (BENV("BEY_TRACE_SLICE"))
             std::fprintf(stderr, "[slice] t=%.4f pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x r31=%08x\n",
                          double(m.now) / double(kCpuHz), m.cpu.pc, m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5],
@@ -3375,6 +5113,10 @@ int main(int argc, char** argv) {
             // instead of being run off at full speed.
             static auto pace_wall = wall_start;
             static u64 pace_now = 0;
+            if (g_pace_reset) { // a loaded state moved guest time
+                pace_wall = std::chrono::steady_clock::now();
+                pace_now = m.now;
+            }
             auto wall = std::chrono::steady_clock::now() - pace_wall;
             auto guest = std::chrono::milliseconds(u64((m.now - pace_now) * 1000 / kCpuHz));
             if (wall > guest + std::chrono::milliseconds(100)) {
@@ -3392,6 +5134,10 @@ int main(int argc, char** argv) {
             static auto last_t = wall_start;
             static u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
             static double last_slept = 0, last_gpu_wait = 0;
+            if (g_pace_reset) { // a loaded state moved guest time and the counters
+                last_now = m.now; last_fields = m.fields; last_flips = m.xfb_flips; last_skip = m.idle_skipped;
+                g_pace_reset = false;
+            }
             const auto t = std::chrono::steady_clock::now();
             const double dt = std::chrono::duration<double>(t - last_t).count();
             if (dt >= 1.0) {
@@ -3406,6 +5152,29 @@ int main(int argc, char** argv) {
                 st.field = m.fields;
                 m.eop.metrics(double(m.xfb_flips - last_flips) / dt, double(m.fields - last_fields) / dt, st.speed);
                 m.eop.host_stats(st);
+                if (m.lan) {
+                    const bey::LanStatus ls = m.lan->status();
+                    NpStats np{};
+                    np.active = ls.active;
+                    np.is_host = ls.is_host;
+                    np.delay_fields = ls.delay;
+                    np.peers = 2;
+                    np.ping_ms = ls.ping_ms;
+                    np.ping_p95_ms = ls.ping_p95_ms;
+                    np.field = ls.field;
+                    np.stalls = ls.stalls;
+                    np.stall_ms = ls.stall_ms;
+                    np.bytes_in = ls.bytes_in;
+                    np.bytes_out = ls.bytes_out;
+                    std::snprintf(np.state, sizeof np.state, "%s", ls.state.c_str());
+                    std::snprintf(np.peer_name, sizeof np.peer_name, "%s", ls.peer_name.c_str());
+                    std::snprintf(np.message, sizeof np.message, "%s", ls.message.c_str());
+                    std::snprintf(np.path, sizeof np.path, "direct");
+                    np.relay_ms = -1;
+                    np.slot = ls.is_host ? 0 : 1;
+                    np.slot_count = 2;
+                    m.eop.netplay_stats(np);
+                }
                 // Headroom: the speed the CPU thread could sustain unpaced.
                 if (st.cpu_busy > 0.01) m.eop.max_speed(st.speed / st.cpu_busy);
                 if (BENV("BEY_TRACE_PERF"))
@@ -3417,6 +5186,20 @@ int main(int argc, char** argv) {
                 last_skip = m.idle_skipped; last_slept = m.slept; last_gpu_wait = m.gpu_wait_s;
             }
         }
+    }
+    };
+    g_run_loop = run_loop;
+    g_irq_pending = static_cast<volatile int*>(dlsym(m.core_lib, "nimbus_irq_pending"));
+    using BridgeRun = int (*)(void (*)());
+    using SetService = void (*)(int (*)(NimbusCPU*));
+    auto bridge_run = reinterpret_cast<BridgeRun>(dlsym(m.core_lib, "sagas_bridge_run"));
+    if (auto set_service = reinterpret_cast<SetService>(dlsym(m.core_lib, "sagas_bridge_set_service")))
+        set_service(&host_service);
+    if (bridge_run && !BENV("BEY_NO_BRIDGE")) {
+        std::fprintf(stderr, "beyblade-gc: running on the core's bridge (strands)\n");
+        if (!bridge_run(&strand_body)) run_loop();
+    } else {
+        run_loop();
     }
 
     card_flush(m);
@@ -3451,8 +5234,22 @@ int main(int argc, char** argv) {
                  (unsigned long long)m.eop.tap_fifo_bytes, (unsigned long long)m.lift_draws,
                  (unsigned long long)m.lift_spills);
     m.eop.close();
+    if (m.efb_peeks || m.efb_pokes || m.efb_peeks_served)
+        std::fprintf(stderr, "beyblade-gc: EFB peeks %llu from the renderer's depth, %llu answered 0; pokes %llu (ignored)\n",
+                     (unsigned long long)m.efb_peeks_served, (unsigned long long)m.efb_peeks, (unsigned long long)m.efb_pokes);
+    if (m.ucode == 4)
+        std::fprintf(stderr, "beyblade-gc: JAudio: %llu commands, %llu sub-frames mixed, voices ended %llu / stopped %llu\n",
+                     (unsigned long long)m.jaudio.commands, (unsigned long long)m.jaudio.sub_frames_done,
+                     (unsigned long long)m.jaudio.voices_ended, (unsigned long long)m.jaudio.voices_stopped);
+    if (m.lan) m.lan->bye();
     std::fprintf(stderr, "beyblade-gc: stopped after %llu fields (%.2f guest seconds): %s\n",
                  (unsigned long long)m.fields, double(m.now) / double(kCpuHz),
                  m.stop_reason.empty() ? "done" : m.stop_reason.c_str());
+    if (const char* dump = BENV("BEY_DUMP_RAM")) { // diagnostics: guest RAM at an ordinary stop too (frame limit, window closed)
+        if (FILE* f = std::fopen(dump, "wb")) {
+            std::fwrite(m.ram, 1, kRamSize, f);
+            std::fclose(f);
+        }
+    }
     return 0;
 }

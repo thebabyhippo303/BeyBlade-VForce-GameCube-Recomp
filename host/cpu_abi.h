@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
+// Copyright (c) 2026 The SMS GC TNRP contributors.
 //
 // Host-side view of the lifted-module ABI (Nimbus Lifter Kit 07, GameCube
 // chain pipeline, module version 3 / CPU state version 4).
@@ -9,8 +9,8 @@
 // PROVENANCE.md, and gc_host.cpp refuses to run a module whose descriptor
 // reports a different state size, so a kit upgrade cannot silently
 // desynchronise the host.
-#ifndef BEYBLADE_GC_CPU_ABI_H
-#define BEYBLADE_GC_CPU_ABI_H
+#ifndef TNRP_GC_CPU_ABI_H
+#define TNRP_GC_CPU_ABI_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -115,4 +115,4 @@ static constexpr u32 kMmioBase = 0xCC000000u;
 static constexpr u32 kMsrEE = 0x00008000u; // external interrupts enabled
 static constexpr u32 kMsrFP = 0x00002000u;
 
-#endif // BEYBLADE_GC_CPU_ABI_H
+#endif // TNRP_GC_CPU_ABI_H

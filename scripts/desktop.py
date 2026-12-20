@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-# Copyright (c) 2026 The Beyblade GC Template contributors.
-"""Create a Linux desktop entry ("Play Beyblade") that opens the launcher.
+# Copyright (c) 2026 The SMS GC TNRP contributors.
+"""Create a Linux desktop entry ("Play Beyblade VForce: Super Tournament Battle") that opens the launcher.
 
   scripts/desktop.py [DIRECTORY]   default ~/.local/share/applications
 
@@ -53,11 +53,11 @@ def main():
         icon_path = WORK / "icon.png"
         square_icon(disc, icon_path)
         icon = str(icon_path)
-    entry = dest / "beyblade-vforce-stb.desktop"
+    entry = dest / "beyblade-vforce-tnrp.desktop"
     entry.write_text(
         "[Desktop Entry]\n"
         "Type=Application\n"
-        "Name=Play Beyblade VForce\n"
+        "Name=Play Beyblade VForce: Super Tournament Battle\n"
         "Comment=Beyblade VForce: Super Tournament Battle (native GameCube port)\n"
         f"Exec=env BEY_WORK={WORK} {ROOT / 'scripts/launcher.sh'}\n"
         f"Icon={icon}\n"

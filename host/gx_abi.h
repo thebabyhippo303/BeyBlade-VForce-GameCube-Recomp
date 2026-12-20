@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
+// Copyright (c) 2026 The SMS GC TNRP contributors.
 //
 // Declarations of the Eye of Providence Direct GX ABI (API v3) that the host
 // and the lifted core use to exchange typed GX records. These are interface
 // declarations written for this port (same GPL-3.0-only terms as EoP's
 // public gx_api.h); no renderer code is included.
-#ifndef BEYBLADE_GC_GX_ABI_H
-#define BEYBLADE_GC_GX_ABI_H
+#ifndef TNRP_GC_GX_ABI_H
+#define TNRP_GC_GX_ABI_H
 
 #include <cstdint>
 #include <cstring>
 
-namespace bey {
+namespace tnrp {
 
 constexpr uint32_t kGxApiVersion = 3u;
 
@@ -80,6 +80,6 @@ inline void host_gx_put_draw(NimbusGxStream* s, uint32_t op, uint32_t count, con
     s->pay += words;
 }
 
-} // namespace bey
+} // namespace tnrp
 
-#endif // BEYBLADE_GC_GX_ABI_H
+#endif // TNRP_GC_GX_ABI_H

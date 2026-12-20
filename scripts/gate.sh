@@ -12,7 +12,7 @@ check_absent 'dolphin|ppsspp|pcsx2|mgba|melonds'
 # The host must refuse to run without EoP.
 grep -q -- '--eop is required' host/gc_host.cpp || { echo "gate: EoP-required check missing in host" >&2; fail=1; }
 # No game inputs or generated artefacts tracked in the tree.
-if git ls-files | grep -qiE '\.(iso|gcm|dol|raw)$|19B532\.so'; then echo "gate: game data in tree" >&2; fail=1; fi
+if git ls-files | grep -qiE '\.(iso|gcm|dol|raw|so|dll|exe|apk|zip|7z)$'; then echo "gate: game data or binary in tree" >&2; fail=1; fi
 [ -s LICENSE ] || { echo "gate: LICENSE missing" >&2; fail=1; }
 [ -f third_party/hashi/LICENSE ] || { echo "gate: Hashi license missing" >&2; fail=1; }
 [ "$fail" -eq 0 ] && echo "gate: PASS"

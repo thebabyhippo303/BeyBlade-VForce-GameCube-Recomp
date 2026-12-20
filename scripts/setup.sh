@@ -33,17 +33,26 @@ echo "== host"
 if [ $# -gt 0 ]; then
   echo "== disc"
   DISC="$(python3 -I "$ROOT/scripts/beydisc.py" import "$1")"
-  echo "== lift (Nimbus Lifter Kit 07, pinned)"
-  if ls "$WORK"/ppc/native/*.so >/dev/null 2>&1; then
+  GAME="$(python3 -I "$ROOT/scripts/beydisc.py" info "$DISC" | cut -d" " -f1)"
+  GW="$WORK/$GAME"
+  echo "== core ($GAME)"
+  if ls "$GW"/core/*.so >/dev/null 2>&1; then
+    echo "setup: using the core you supplied in $GW/core"
+  elif ls "$GW"/ppc/native/*.so >/dev/null 2>&1; then
     # an existing lift is kept only when it is what make_core.sh builds today
-    OPT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("optimization", "?"))' "$WORK/ppc/result.json" 2>/dev/null || echo "?")"
+    OPT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("optimization", "?"))' "$GW/ppc/result.json" 2>/dev/null || echo "?")"
     if [ "$OPT" != "${BEY_OPT:-O2}" ]; then
-      echo "setup: $WORK/ppc was lifted at -$OPT; this version builds -${BEY_OPT:-O2} (much faster)." >&2
-      echo "setup: remove $WORK/ppc and run setup again to re-lift (a few minutes)." >&2
+      echo "setup: $GW/ppc was lifted at -$OPT; this version builds -${BEY_OPT:-O2} (much faster)." >&2
+      echo "setup: remove $GW/ppc and run setup again to re-lift (a few minutes)." >&2
       exit 1
     fi
-    echo "setup: core already lifted in $WORK (-$OPT)"
-  else "$ROOT/scripts/make_core.sh" "$DISC"; fi
+    echo "setup: core already lifted in $GW (-$OPT)"
+  elif [ -f "$ROOT/lift/$GAME/lift-profile.json" ] || [ -f "$ROOT/lift/lift-profile.json" ]; then
+    echo "== lift (Nimbus Lifter 70c9e2c, pinned)"
+    "$ROOT/scripts/make_core.sh" "$DISC"
+  else
+    echo "setup: $GAME has no lift profile yet (lift/README.md): put its core in $GW/core/ to play it" >&2
+  fi
   echo "setup: done. Play with scripts/launcher.sh, or scripts/run.sh"
 else
   echo "setup: done. Give your disc to the launcher (scripts/launcher.sh) or run scripts/setup.sh DISC"

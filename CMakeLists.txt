@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 cmake_minimum_required(VERSION 3.25)
-project(BeybladeGCEmberTemplate LANGUAGES C CXX)
+project(BeybladeGcTnrp LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,9 +21,16 @@ target_compile_options(hashi_gc_cheats PRIVATE -Wall -Wextra -Wno-unused-paramet
 add_executable(beyblade-gc
   host/gc_ax.cpp
   host/gc_host.cpp
-  host/gc_disc.cpp)
+  host/gc_disc.cpp
+  host/gc_lan.cpp)
 target_include_directories(beyblade-gc PRIVATE host)
-target_link_libraries(beyblade-gc PRIVATE hashi_gc_dev hashi_gc_cheats dl pthread m)
+if(WIN32)
+  # Windows x64 (LLVM-MinGW): sockets for LAN play; the C++ runtime linked in, so the host is one file
+  target_link_libraries(beyblade-gc PRIVATE hashi_gc_dev hashi_gc_cheats ws2_32)
+  target_link_options(beyblade-gc PRIVATE -static)
+else()
+  target_link_libraries(beyblade-gc PRIVATE hashi_gc_dev hashi_gc_cheats dl pthread m)
+endif()
 target_compile_options(beyblade-gc PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-unused-function)
 
 enable_testing()

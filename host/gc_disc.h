@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Copyright (c) 2026 The Beyblade GC Template contributors.
-#ifndef BEYBLADE_GC_DISC_H
-#define BEYBLADE_GC_DISC_H
+// Copyright (c) 2026 The SMS GC TNRP contributors.
+#ifndef TNRP_GC_DISC_H
+#define TNRP_GC_DISC_H
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace bey {
+namespace tnrp {
 
 // A GameCube disc image (the user's own dump) or a bare main.dol.
 // The disc bytes and everything derived from them stay local to the
@@ -73,6 +73,6 @@ class Disc {
     uint32_t bss_length_ = 0;
 };
 
-} // namespace bey
+} // namespace tnrp
 
-#endif // BEYBLADE_GC_DISC_H
+#endif // TNRP_GC_DISC_H
