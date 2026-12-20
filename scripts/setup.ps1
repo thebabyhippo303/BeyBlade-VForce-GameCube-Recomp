@@ -124,8 +124,8 @@ if ($Disc) {
     } elseif ($Lifted) {
         $ResFile = Join-Path $Gw 'ppc\result.json'
         $Opt = if (Test-Path $ResFile) { ((Get-Content $ResFile -Raw | ConvertFrom-Json).optimization) } else { '?' }
-        $WantOpt = if ($env:BEY_OPT) { $env:BEY_OPT } else { 'O2' }
-        if ($Opt -ne $WantOpt) {
+        $WantOpt = if ($env:BEY_OPT) { $env:BEY_OPT } else { 'O3' }
+        if (($Opt -ne $WantOpt) -and ($Opt -notin @('O2', 'O3'))) {
             throw "setup: $(Join-Path $Gw 'ppc') was lifted at -$Opt; remove it and run Set up again for -$WantOpt"
         }
         Write-Host "setup: core already lifted in $Gw (-$Opt)"
