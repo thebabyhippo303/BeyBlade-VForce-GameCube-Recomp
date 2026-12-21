@@ -170,8 +170,10 @@ public class LauncherActivity extends Activity {
         File core = Paths.core(this, game());
         boolean coreOk = core.isFile();
         if (Paths.bundled(this)) {
-            coreRow.setText(coreOk ? "✓ Native arm64 core included" : "Missing bundled core. Reinstall this package.");
+            coreRow.setVisibility(coreOk ? View.GONE : View.VISIBLE);
+            coreRow.setText(coreOk ? "" : "Package incomplete. Reinstall the app.");
         } else {
+            coreRow.setVisibility(View.VISIBLE);
             coreRow.setText(coreOk ? "✓ Imported core  ·  " + (core.length() >> 20) + " MiB"
                     : "Choose your Android arm64 core (.so) for " + NAMES[g] + ".");
         }
