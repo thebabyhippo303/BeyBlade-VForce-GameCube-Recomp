@@ -135,17 +135,33 @@ Controllers attach automatically as Player 1 through Eye of Providence's SDL3 in
 
 ---
 
-## Status
+## Status (`v0.1.0`)
 
-- **Linux x86-64:** Playable natively — tournament matches with launches, collisions, Bit-Beast attacks on both sides, and Sleep Out results driven live in the EoP window; MusyX/AX audio mixed by the host; memory card creates and reads back saves.
-- **Windows x64 & Android arm64 (`14eaa48`):** Multi-REL `.dll` / `.so` builders, cross-platform UDP LAN lockstep, ARM64 `steady_clock` slice amortization, single shared Android `memfd`, zero-alloc `host_gx_lift`, and latched `SelectThread` VI half-line skip are implemented.
-- **Not yet verified / open:** continuing a saved player after a restart, 4-player local controller gameplay, listening to audio quality, and re-measuring the Linux performance tables below on EoP `0.1.7`. See [`docs/STATUS.md`](docs/STATUS.md) for the exact verified list and open faults.
+- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 0bed44b`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `0.1.10`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
+- **Known Issues:** Character selection and win screens currently fall short in visual polish while live stadium gameplay is solid; a follow-up patch is planned.
+- **Not yet verified / open:** continuing a saved player after a restart, 4-player local controller gameplay, and listening to audio quality. See [`docs/STATUS.md`](docs/STATUS.md) for the detailed historical bring-up log.
 
 ---
 
 ## Performance
 
-### Android arm64 (Retroid Pocket 5 · Snapdragon 865 / Cortex-A77 · `ff88868` A/B)
+### `v0.1.0` Across All Three Platforms (`EoP 0.1.10` · `Kami 0bed44b`)
+
+Uncapped throughput measured on the deterministic 12.75-minute gameplay replay (`45,871` fields, `716/716` 24 MiB RAM checkpoints matched, `24,183,466` typed Direct GX draws, `0` FIFO bytes) with idle hosts and matching baseline runs, plus cold-cache live launch verification:
+
+| Platform / Hardware | Baseline | `v0.1.0` | Speedup | Live Cold-Cache Shaders |
+| :--- | :---: | :---: | :---: | :---: |
+| **Windows x64** (Ryzen 7 5700X3D · RTX 5070) | `308.9 FPS` | **`351.6 FPS`** (`5.86×`) | **`+13.8%`** | `34/34` (`0.7 s`, `0` mid-game) |
+| **Linux x86-64** (Core Ultra 7 155H, turbo `4.6 GHz`) | `270.9 FPS` | **`317.3 FPS`** portable / **`320.2 FPS`** AVX2 | **`+17.1%` / `+18.2%`** | `34/34` (`0.8 s`, `0` mid-game) |
+| **Android arm64** (Retroid Pocket 5 · SD865 / Adreno 650) | `258.9 FPS` | **`316.7 FPS`** (`5.28×`) | **`+22.3%`** | `34/34` (`0` mid-game) |
+
+Live gameplay notes:
+- **Android RP5 (`3× 1920×1440`):** `134.6–137.2 / 60 FPS` (`7.3–7.4 ms`, `228–232%` speed, `62–74%` CPU with Adreno 650 saturated at `100%`), sustaining `93.5–113.5 FPS` during multi-bey clashes across `71,065` fields / `24.9M` draws.
+- **Windows x64 (`2× 1280×960`):** `59.8–60.3 / 60` (`16.6–16.7 ms`, `100%` speed, `210–272%` max headroom) across Title → Registration → BBA Hall → Free Battle → 3D Stadium → Sleep Out WIN → Round 2 (`11,045` fields, `2,991,610` draws).
+
+### Earlier Optimization Milestones (Historical Baselines)
+
+#### Android arm64 (Retroid Pocket 5 · Snapdragon 865 / Cortex-A77 · `ff88868` A/B)
 
 Matched 8.0-second `4,000 Hz` `simpleperf` PMU comparison during live combat before/after amortizing `steady_clock::now()` in `run_loop` (ARM Erratum 1418040 trapped every 4k-cycle timer read into EL1), sharing a single `memfd` across REL aliases, and eliminating per-draw `host_gx_lift` heap allocations:
 
@@ -157,7 +173,7 @@ Matched 8.0-second `4,000 Hz` `simpleperf` PMU comparison during live combat bef
 
 Commit `14eaa48` additionally latches `SelectThread` across non-interrupt VI half-lines to skip the remaining spin loop without re-lifting.
 
-### Linux x86-64 (Eye of Providence `0.1.2` baseline — not yet re-measured on `0.1.4`–`0.1.7`)
+#### Linux x86-64 (Eye of Providence `0.1.2` historical baseline)
 
 Measured 2026-12-18 on Intel Core Ultra 7 155H (Arc graphics, Linux, 15 GB) with the `-O2` core across a deterministic recorded tournament route (21,000 fields = 350 guest seconds; 20,849 pictures), `BEY_FRAME_LOG`:
 
@@ -192,14 +208,15 @@ At the launcher's default 2× (`1280×960`), the stadium held **59.7 FPS avg** /
 | no 2 MiB pages | 301.7 | 128.2 | 116 | 7.8 |
 | no deterministic GPU sync | 348.6 | 131.2 | 130 | 7.6 *(non-exact match)* |
 
-> *Before the optimization pass, the same route ran at 43.6 FPS avg uncapped (7.4 1% low) and dropped to 5–6 FPS at battle transitions due to EoP `0.1.1`'s 64 MiB texture cache (fixed upstream in EoP `0.1.2`). Uncapped, the bottleneck is now the renderer's GX/GPU threads, not the CPU host. Windows pacing, PGO/BOLT, and Linux EoP `0.1.7` re-measurement remain open.*
+> *Before the initial optimization pass, the same route ran at 43.6 FPS avg uncapped (7.4 1% low) and dropped to 5–6 FPS at battle transitions due to EoP `0.1.1`'s 64 MiB texture cache (fixed upstream in EoP `0.1.2`). Uncapped, the bottleneck is now primarily the renderer's GX/GPU threads rather than the CPU host. See the `v0.1.0` table above for current cross-platform measurements on EoP `0.1.10`.*
 
 ---
 
 ## Replay, Diagnostics & Tests
 
-Run options: `--frames N`, `--seconds N`, `--uncapped`, `--status-every N`, `--trace-{mmio,spr,di,si,dsp,exi} N`, `--save-dir DIR`, `--card-a FILE`, `--eop-dir DIR`, `--idle ADDR:SDA` (see `build/kami-gc --help`).
+Run options: `--frames N`, `--seconds N`, `--uncapped`, `--status-every N`, `--trace-{mmio,spr,di,si,dsp,exi} N`, `--save-dir DIR`, `--card-a FILE`, `--eop-dir DIR`, `--texture-pack DIR`, `--shader-seed DIR`, `--target-fps FPS`, `--idle ADDR:SDA` (see `build/kami-gc --help`).
 
+- **Deterministic session record/replay (`KREC v1`):** `--record-session FILE`, `--replay-session FILE` (verifies 24 MiB RAM checkpoints every 64 fields), `--no-replay-verify`
 - **Pad record/replay:** `KAMI_PAD_RECORD=FILE`, `KAMI_PAD_REPLAY=FILE`
 - **Tracing:** `KAMI_TRACE_PAD`, `KAMI_TRACE_MC`, `KAMI_TRACE_PERF`, `KAMI_TRACE_VI=LO:HI`, `KAMI_TRACE_FIN=LO:HI`, `KAMI_FRAME_LOG=FILE`, `KAMI_DUMP_RAM=FILE`
 - **Performance toggles:** `KAMI_DET_SYNC=0`, `KAMI_PLACE=off`, `KAMI_HUGETEXT=0`, `KAMI_HUGERAM=0`
@@ -216,12 +233,12 @@ scripts/gate.sh                               # source rules (EoP required, no F
 
 | Path | What |
 | :--- | :--- |
-| `scripts/kami.py` | Fetches & verifies pinned **Kami-No-Shinden** (`dc3b262`) shared GPL-3.0 GameCube host (`kami-gc`: DOL/REL loader, Flipper devices, EoP Direct GX session, AX/MusyX audio, memory card, `KMGL` UDP LAN lockstep, Hashi `gc-dev` + `gc-cheats`) |
+| `scripts/kami.py` | Fetches & verifies pinned **Kami-No-Shinden** (`0bed44b`) shared GPL-3.0 GameCube host (`kami-gc`: DOL/REL loader, Flipper devices, EoP Direct GX session, AX/MusyX audio, memory card, `KMGL` UDP LAN lockstep, `KREC v1` session record/replay, Hashi `gc-dev` + `gc-cheats`) |
 | `scripts/psfast.py` | Paired-single register-local lowerer, `cg_ps.h`, and `.text.unlikely` cold `*_orig` section splitter |
 | `CMakeLists.txt` | Thin CMake wrapper delegating `kami-gc` + `hashi_gc_dev` + `disc_table` + `retrace_wait` tests to `Kami-No-Shinden` |
 | `lift/` | Lift profiles (`main.dol`, `menu.rel`, `battle.rel`), `rel-images.txt`, `idle.txt`, and Direct GX descriptors |
 | `launcher/launcher.py` | Graphical launcher (`--check` prints readiness without a window) |
-| `scripts/` | `setup.*`, `run.*`, `launcher.*`, `desktop.py`, `build_eop.sh`, `build_host.sh`, `make_core.*`, `package_windows.*`, `beydisc.py`, `gate.sh` |
+| `scripts/` | `setup.*`, `run.*`, `launcher.*`, `desktop.py`, `build_eop.sh`, `build_host.sh`, `make_core.*`, `package_linux.sh`, `package_windows.*`, `beyblade_launcher_stub.c`, `beydisc.py`, `beypack.py`, `gate.sh` |
 | `android/` | Android arm64 launcher & multi-REL core builders (`libmain.so` built from `Kami-No-Shinden`) |
 | `docs/PORTING.md` · `docs/STATUS.md` | Build methodology · verified list and open faults |
 
@@ -233,13 +250,13 @@ scripts/gate.sh                               # source rules (EoP required, no F
 - **`T+1h51m`–`T+2h31m`** — Direct GX boot (zero FIFO); `menu.rel` and `battle.rel` cores lifted and switched by PC.
 - **`T+3h18m`–`T+3h42m`** — AX/MusyX DSP frame mixing; memory card save/readback; **first natively played fights** (Ozuma, Ray, Goki).
 - **12-18** — Overlay telemetry, GTK launcher, archive import, single-core multi-REL lift (`709d190`), `-O2`/idle/affinity/2 MiB pages, EoP `0.1.2` texture cache fix (`0f2509e`), VI half-line fix (60 FPS on screen), deterministic GPU sync, EoP `0.1.4` launcher Free Battle vs. Tyson.
-- **12-20** — Multi-REL Windows x64 + Android arm64 builders (`6148009`), `-48.5%` ARM64 slice-timer fix + shared Android `memfd` (`ff88868`), latched `SelectThread` VI half-line skip (`d05d983` / `14eaa48`), pinned EoP `0.1.7`, and migrated onto shared **Kami-No-Shinden** (`dc3b262`, zero duplicated `host/` or `third_party/`).
+- **12-20** — Multi-REL Windows x64 + Android arm64 builders (`6148009`), `-48.5%` ARM64 slice-timer fix + shared Android `memfd` (`ff88868`), latched `SelectThread` VI half-line skip (`d05d983` / `14eaa48`), migrated onto shared **Kami-No-Shinden** (`dc3b262` → `0bed44b`), upgraded to **EoP `0.1.10`** with pre-boot loading screen, `34/34` pre-warmed shader pipelines (`0` mid-game compiles), HD texture packs, redesigned Android GameCube touch controls, `KREC v1` deterministic replay, and **`v0.1.0`** published across Linux, Windows, and Android.
 
 ## Changes Made to Eye of Providence
 
 - **`0.1.2` (`0f2509e`):** Decoded original-texture cache sized from available memory (`256–1024` MiB desktop, `128–512` MiB Android, `8,192` entries) instead of fixed `64` MiB / `512` entries.
-- **Subsequent releases pinned by setup:** `0.1.3` (`sagas_gx_efb_peek_z`), `0.1.4` (TMEM preloads + NaN light attenuation), `0.1.5` (CPU-written XFB), `0.1.6` (texture-copy descriptor alignment), and **`0.1.7`** (currently pinned in `scripts/build_eop.sh`; gameplay not re-measured on `0.1.7`).
+- **Subsequent releases pinned by setup:** `0.1.3` (`sagas_gx_efb_peek_z`), `0.1.4` (TMEM preloads + NaN light attenuation), `0.1.5` (CPU-written XFB), `0.1.6` (texture-copy descriptor alignment), `0.1.7`, and **`0.1.10`** (currently pinned across Linux, Windows, and Android: pre-boot loading screen, `initial_pipeline_cache.db` shader seed loader, 60 FPS performance HUD, HD texture pack loading, and redesigned GameCube Android touch controls).
 
 ## License and Provenance
 
-Host, scripts, launcher, and docs are **GPL-3.0-only** ([`LICENSE`](LICENSE)). The shared GameCube host (**Kami-No-Shinden**, pinned in `scripts/kami.py` and staged into binary packages with its full GPL-3.0 source and Hashi `gc-dev` / `gc-cheats` notices) is **GPL-3.0-only**. Nimbus Lifter (pinned Kit 07 commit), Eye of Providence (`0.1.7`), and the game disc are not bundled in this repository. AX/MusyX handling was written from the public SDK reconstruction and public MusyX runtime (AxioDL, CC0); no emulator code is used. Exact revisions and digests live in [`PROVENANCE.md`](PROVENANCE.md).
+Host, scripts, launcher, and docs are **GPL-3.0-only** ([`LICENSE`](LICENSE)). The shared GameCube host (**Kami-No-Shinden**, pinned in `scripts/kami.py` and staged into binary packages with its full GPL-3.0 source and Hashi `gc-dev` / `gc-cheats` notices) is **GPL-3.0-only**. Nimbus Lifter (pinned Kit 07 commit), Eye of Providence (`0.1.10`), and the game disc are not bundled in this repository. AX/MusyX handling was written from the public SDK reconstruction and public MusyX runtime (AxioDL, CC0); no emulator code is used. Exact revisions and digests live in [`PROVENANCE.md`](PROVENANCE.md).
