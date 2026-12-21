@@ -5,10 +5,11 @@
 **Native static recompilation of *Beyblade VForce: Super Tournament Battle* (GameCube, USA · `GBTE70`)**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Release: v0.1.0](https://img.shields.io/badge/Release-v0.1.0%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/releases/tag/v0.1.0)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20Windows%2011%20x64%20%7C%20Android%20arm64-2f81f7.svg)](#quick-start)
-[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%20dc3b262-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
+[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%200bed44b-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
 [![Lifter: Nimbus Lifter](https://img.shields.io/badge/lifter-Nimbus%20Lifter%20Kit%2007-d29922.svg)](https://github.com/thebabyhippo303/Nimbus-Lifter)
-[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%200.1.7-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
+[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%200.1.10-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
 [![Multiplayer](https://img.shields.io/badge/multiplayer-Local%20%2B%20UDP%20LAN%20lockstep-8957e5.svg)](#status)
 [![Visit nimbusrecomp.org](https://img.shields.io/badge/web-nimbusrecomp.org-ff69b4.svg)](https://nimbusrecomp.org)
 
@@ -69,7 +70,17 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 
 ## Quick Start
 
-### Linux x86-64
+### Prebuilt Launchers ([`v0.1.0` on Releases](https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/releases/tag/v0.1.0))
+
+Download the release for your platform, launch it, select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.rvz`, `.wia`, `.nkit.iso`, `.7z`, or `.zip`), and click **PLAY** — no coding or setup required. Zero game assets or ROMs are included.
+
+- **Linux x86-64:** [`beyblade-linux-x86_64.run`](https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/releases/tag/v0.1.0) — run `chmod +x beyblade-linux-x86_64.run && ./beyblade-linux-x86_64.run`
+- **Windows x64:** [`beyblade-windows-x86_64.exe`](https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/releases/tag/v0.1.0) — double-click to launch
+- **Android arm64:** [`beyblade.apk`](https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/releases/tag/v0.1.0) — install, tap **Choose disc…**, and tap **PLAY**
+- **Cross-platform LAN:** Both players must run the same release build and matching disc; mismatched builds stop cleanly before play.
+- **HD texture packs:** Use **HD textures…** in the launcher to attach an existing `.zip`/`.7z` pack or extracted folder for `GBTE70`.
+
+### Building from source — Linux x86-64
 
 Requirements: Vulkan driver (`libvulkan.so.1`, `libpng16`, `libfreetype`), Clang 20 (or clang), CMake 3.25+, Ninja, Python 3.12+, `git`, `curl`, `patch`, `binutils` (`nm`), `python3-gi` + GTK 3 (launcher), and `7z` (archives).
 
@@ -79,8 +90,8 @@ sudo apt-get install build-essential git cmake ninja-build clang-20 python3 pyth
 ```
 
 ```sh
-# 1. Once: download Eye of Providence 0.1.7 (checksum pinned), build the host,
-#    unpack and check your disc, lift and compile main.dol + menu.rel + battle.rel (../work).
+# 1. Once: download Eye of Providence 0.1.10 (checksum pinned), build the host,
+#    unpack and check your disc, and lift main.dol + menu.rel + battle.rel (../work).
 scripts/setup.sh "/path/to/your/Beyblade disc or archive"
 
 # 2. Play via the graphical launcher...
@@ -92,15 +103,15 @@ scripts/run.sh
 scripts/desktop.py
 ```
 
-The lift (Nimbus Lifter, pinned) builds one native core combining `main.dol`, `menu.rel`, and `battle.rel` into a single `.so` (a few minutes, ~300 MB in `../work/`). `EOP_FROM_SOURCE=1 scripts/setup.sh …` builds Eye of Providence from source; `EOP_LIB=/path/to/libsagas_live_graphics.so` uses an existing library.
+`EOP_FROM_SOURCE=1 scripts/setup.sh …` builds Eye of Providence from source; `EOP_LIB=/path/to/libsagas_live_graphics.so` uses an existing library.
 
-### Windows 11 x64
+### Building from source — Windows 11 x64
 
-Cross-build the downloadable Windows x64 archive on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows). Uses pinned LLVM-MinGW `20261215`, `scripts/kami.py` (`Kami-No-Shinden dc3b262`), and multi-image REL support (`scripts/make_core.py`) with `scripts/psfast.py` paired-single inlining, `-O3`, `.text.unlikely` cold-section splitting, and checked memory default (`BEY_FASTMEM=0`, avoiding Android ART `libsigchain` and Windows `KUSER_SHARED_DATA` conflicts), producing `GBTE70.dll` with `rel5` and `rel4` symbols.
+Cross-build on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows) using pinned LLVM-MinGW `20261215`, `Kami-No-Shinden 0bed44b`, and Eye of Providence `0.1.10`.
 
-### Android arm64
+### Building from source — Android arm64
 
-Multi-REL `arm64-v8a` builders are live in `android/make_core.sh` and `android/build.sh` (NDK r29 + API 35, pinned to `Kami-No-Shinden dc3b262`). Includes the same-core LAN warning and optional direct Host IPv4 field (`30f004a`), embeds `lift/` `rel-images.txt` and `idle.txt` into `strings.xml`, shares a single `memfd` mapping across all REL aliases, and compiles cores with `-O3`, `scripts/psfast.py` paired-single register-local inlining (`63` functions / `3,741` statements), checked memory by default (`BEY_FASTMEM=0`, avoiding ART `libsigchain` `SIGSEGV` traps), and `.text.unlikely` cold `*_orig` section splitting.
+Build from source with NDK r29 + API 35 via `android/make_core.sh` and `android/build.sh` (pinned to `Kami-No-Shinden 0bed44b` and Eye of Providence `0.1.10`). Includes redesigned GameCube touch controls, optional direct Host IPv4 LAN join, HD texture pack import, and the Eye of Providence pre-boot loading screen.
 
 ---
 
