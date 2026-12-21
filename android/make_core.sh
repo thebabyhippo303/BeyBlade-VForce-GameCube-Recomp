@@ -68,9 +68,14 @@ FASTMEM="${BEY_FASTMEM:-0}"
 PSFAST="${BEY_PSFAST:-1}"
 SPLIT_COLD="${BEY_SPLIT_COLD:-1}"
 KEEP_UNSTRIPPED="${BEY_KEEP_UNSTRIPPED:-}"
-echo "android/make_core.sh: cross-compiling $GAME for arm64-v8a (-$OPT, fastmem=$FASTMEM, psfast=$PSFAST, split_cold=$SPLIT_COLD, $JOBS jobs) -> $OUT_DIR/$GAME.so"
+PGO_GEN="${BEY_PGO_GEN:-}"
+PGO_USE="${BEY_PGO_USE:-}"
+LTO_MODE="${BEY_LTO:-}"
+BOLT_RELOCS="${BEY_BOLT_EMIT_RELOCS:-0}"
+OUT_NAME="${BEY_OUT_NAME:-}"
+echo "android/make_core.sh: cross-compiling $GAME for arm64-v8a (-$OPT, fastmem=$FASTMEM, psfast=$PSFAST, split_cold=$SPLIT_COLD, lto=${LTO_MODE:-off}, pgo=${PGO_GEN:+gen}${PGO_USE:+use}, bolt_relocs=$BOLT_RELOCS, $JOBS jobs)"
 
-python3 -IB - "$REPO_ROOT" "$PPC" "$OUT_DIR" "$GAME" "$CC" "$STRIP" "$NM" "$OBJCOPY" "$OPT" "$JOBS" "$FASTMEM" "$PSFAST" "$SPLIT_COLD" "$KEEP_UNSTRIPPED" <<'PY'
+python3 -IB - "$REPO_ROOT" "$PPC" "$OUT_DIR" "$GAME" "$CC" "$STRIP" "$NM" "$OBJCOPY" "$OPT" "$JOBS" "$FASTMEM" "$PSFAST" "$SPLIT_COLD" "$KEEP_UNSTRIPPED" "$PGO_GEN" "$PGO_USE" "$LTO_MODE" "$BOLT_RELOCS" "$OUT_NAME" <<'PY'
 import concurrent.futures
 import hashlib
 import json
@@ -93,6 +98,15 @@ use_fastmem = sys.argv[11] != "0"
 use_psfast = sys.argv[12] != "0"
 use_split_cold = sys.argv[13] != "0"
 keep_unstripped = sys.argv[14]
+pgo_gen = sys.argv[15].strip()
+pgo_use = sys.argv[16].strip()
+lto_mode = sys.argv[17].strip().lower()
+emit_relocs = sys.argv[18] != "0"
+out_name = sys.argv[19].strip()
+if pgo_gen and pgo_use:
+    raise SystemExit("android/make_core.sh: BEY_PGO_GEN and BEY_PGO_USE are mutually exclusive")
+if pgo_use and not Path(pgo_use).is_file():
+    raise SystemExit(f"android/make_core.sh: BEY_PGO_USE profile not found: {pgo_use}")
 
 sys.path.insert(0, str(repo_root / "scripts"))
 import kami
@@ -103,7 +117,7 @@ src_dir = ppc_dir / "source"
 plan = json.loads((src_dir / "build.json").read_text())
 
 
-def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path, label: str):
+def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path, label: str, allow_lto: bool = True):
     croot, stats = psfast_mod.stage_tree(
         tree_src, stage_dir, split_cold=use_split_cold, enable_psfast=use_psfast
     )
@@ -114,6 +128,12 @@ def compile_tree(tree_src: Path, tree_plan: dict, stage_dir: Path, obj_sub: Path
     flags = [*base_flags, "-Ifuncs", "-" + opt, "-fno-semantic-interposition", "-ffunction-sections"]
     if use_fastmem:
         flags += ["-DNIMBUS_FM_NAKED_A64", "-DNIMBUS_FM_PRESERVE_STORE"]
+    if pgo_gen:
+        flags += [f"-fprofile-generate={pgo_gen}"]
+    elif pgo_use:
+        flags += [f"-fprofile-use={pgo_use}", "-Wno-profile-instr-out-of-date", "-Wno-profile-instr-unprofiled"]
+    if allow_lto and lto_mode in ("thin", "full"):
+        flags += ["-flto=thin" if lto_mode == "thin" else "-flto"]
 
     def compile_one(item):
         idx, rel = item
@@ -147,7 +167,7 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
         img_src = ppc_dir / img["source"]
         img_plan = json.loads((img_src / "build.json").read_text())
         total_units += len(img_plan["units"])
-        parts, st_img = compile_tree(img_src, img_plan, tmp_path / f"src_{prefix}", tmp_path / f"obj_{prefix}", prefix)
+        parts, st_img = compile_tree(img_src, img_plan, tmp_path / f"src_{prefix}", tmp_path / f"obj_{prefix}", prefix, allow_lto=False)
         ps_summary[prefix] = st_img
         joined = tmp_path / f"{prefix}image.o"
         subprocess.run([cc, "-r", "-nostdlib", "-o", str(joined), *map(str, parts)], check=True)
@@ -165,12 +185,21 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
     link_flags = ["-shared", "-Wl,-z,defs", "-Wl,-Bsymbolic-functions"]
     if use_split_cold:
         link_flags.append("-Wl,-z,keep-text-section-prefix")
+    if lto_mode in ("thin", "full"):
+        link_flags.append("-flto=thin" if lto_mode == "thin" else "-flto")
+    if pgo_gen:
+        link_flags.append(f"-fprofile-generate={pgo_gen}")
+    elif pgo_use:
+        link_flags.append(f"-fprofile-use={pgo_use}")
+    if emit_relocs:
+        link_flags += ["-Wl,--emit-relocs", "-Wl,--pack-dyn-relocs=none"]
     subprocess.run([cc, *link_flags, "-o", str(raw_so), *map(str, objects), "-lm"], check=True)
     if keep_unstripped:
         kp = Path(keep_unstripped)
         kp.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(raw_so, kp)
-    subprocess.run([strip, "--strip-unneeded", str(raw_so)], check=True)
+    if not emit_relocs:
+        subprocess.run([strip, "--strip-unneeded", str(raw_so)], check=True)
 
     sym_out = subprocess.check_output([nm, "-D", "--defined-only", str(raw_so)], text=True)
     public = {line.split()[-1] for line in sym_out.splitlines() if line.split()}
@@ -178,7 +207,7 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
     if missing:
         raise SystemExit(f"android/make_core.sh: missing expected exports: {missing}")
 
-    dst_so = out_dir / f"{game}.so"
+    dst_so = out_dir / (out_name if out_name else f"{game}.so")
     os.replace(raw_so, dst_so)
 
 h = hashlib.sha256()

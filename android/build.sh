@@ -4,12 +4,16 @@
 # release (the renderer, SDL3, the C++ runtime and SDL's Java side; downloaded and checked against the SHA-256 pinned
 # below) and the launcher in app/.
 #
-#   android/build.sh            -> ../work/android/beyblade.apk
+#   android/build.sh            -> ../work/android/beyblade.apk (DIY core picker unless BEY_BUNDLE_CORE is set)
 #
-# Environment: ANDROID_NDK (r29), ANDROID_BUILD_TOOLS (aapt2, d8, zipalign, apksigner: build-tools 35),
-# ANDROID_JAR (android.jar of API 35), JAVA_HOME (JDK 17 or later),
-# BEY_KEYSTORE / BEY_KEY_PASS (the signing key: created on the first build when missing; keep it to update the app).
+# Optional environment variables:
+#   BEY_BUNDLE_CORE=/path/to/GBTE70.so       bundle verified arm64 core (player only links disc)
+#   BEY_SHADER_SEED=/path/to/initial_pipeline_cache.db   bundle verified Aurora ver=20 shader seed
+#   BEY_SHADER_SEED_SHA256=<64-hex>          verify shader seed digest
+#   BEY_RECORD_SESSIONS=1                    private RP5 PGO session-recorder build (default 0 for release)
+#   BEY_APK_OUT=/path/to/out.apk             override output APK path
 set -euo pipefail
+unset ZIP ZIPOPT UNZIP UNZIPOPT
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${BEY_WORK:-$(dirname "$ROOT")/work}"
 OUT="$WORK/android"
@@ -17,54 +21,168 @@ B="$OUT/build"
 : "${ANDROID_NDK:?set ANDROID_NDK}" "${ANDROID_BUILD_TOOLS:?set ANDROID_BUILD_TOOLS}" "${ANDROID_JAR:?set ANDROID_JAR}"
 : "${JAVA_HOME:?set JAVA_HOME}"
 export PATH="$JAVA_HOME/bin:$PATH"
-KEYSTORE="${BEY_KEYSTORE:-$OUT/beyblade-release.keystore}"
-mkdir -p "$OUT" "$B"
-
-EOP_VERSION=0.1.8
-EOP_ZIP=eye-of-providence-$EOP_VERSION-android-arm64.zip
-EOP_ZIP_SHA256=da3d67f27b9503b67682d9a7d112969de780761789dea13ec49429373e5308f4
-EOP="$WORK/eye-of-providence-$EOP_VERSION-android-arm64"
-if [ ! -f "$EOP/lib/arm64-v8a/libsagas_live_graphics.so" ]; then
-  echo "== Eye of Providence $EOP_VERSION for Android"
-  [ -f "$WORK/$EOP_ZIP" ] || curl -fL --retry 3 -o "$WORK/$EOP_ZIP" \
-    "https://github.com/thebabyhippo303/eye-of-providence/releases/download/v$EOP_VERSION/$EOP_ZIP"
-  echo "$EOP_ZIP_SHA256  $WORK/$EOP_ZIP" | sha256sum -c --quiet || { echo "android/build.sh: $EOP_ZIP does not match its pinned SHA-256" >&2; exit 1; }
-  rm -rf "$EOP" && unzip -q "$WORK/$EOP_ZIP" -d "$WORK"
+DEFAULT_KS="$OUT/beyblade-release.keystore"
+if [ -f "$WORK/hand-off/beyblade-release.keystore" ]; then
+  DEFAULT_KS="$WORK/hand-off/beyblade-release.keystore"
 fi
+KEYSTORE="${BEY_KEYSTORE:-$DEFAULT_KS}"
+APK_OUT="${BEY_APK_OUT:-$OUT/beyblade.apk}"
+mkdir -p "$OUT" "$B" "$(dirname "$APK_OUT")"
+
+EOP_VERSION=0.1.10
+EOP_ZIP=eye-of-providence-$EOP_VERSION-android-arm64.zip
+EOP_ZIP_SHA256=a423a6d61f806da8edb8d02134f24601bd178bff976820bc483a0bfc54f063ac
+echo "== Eye of Providence $EOP_VERSION for Android"
+if [ ! -f "$WORK/$EOP_ZIP" ]; then
+  curl -fL --retry 3 -o "$WORK/$EOP_ZIP.part" \
+    "https://github.com/thebabyhippo303/eye-of-providence/releases/download/v$EOP_VERSION/$EOP_ZIP"
+  mv "$WORK/$EOP_ZIP.part" "$WORK/$EOP_ZIP"
+fi
+echo "$EOP_ZIP_SHA256  $WORK/$EOP_ZIP" | sha256sum -c --quiet || { echo "android/build.sh: $EOP_ZIP does not match its pinned SHA-256" >&2; exit 1; }
+EOP="$B/eye-of-providence-$EOP_VERSION-android-arm64"
+rm -rf "$EOP"
+unzip -q "$WORK/$EOP_ZIP" -d "$B"
 
 echo "== host (libmain.so)"
 KAMI="$(python3 -IB "$ROOT/scripts/kami.py" --work "$WORK")"
 cmake -S "$ROOT/android" -DKAMI_HOST_DIR="$KAMI" -B "$B/native" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release >/dev/null
-ninja -C "$B/native" main
+ninja -j "${JOBS:-$(nproc)}" -C "$B/native" main
 
 echo "== native libraries"
 LIBS="$B/apk/lib/arm64-v8a"
 rm -rf "$B/apk" && mkdir -p "$LIBS"
 cp "$B/native/libmain.so" "$LIBS/"
-cp "$EOP"/lib/arm64-v8a/*.so "$LIBS/"     # the renderer, SDL3 and the NDK's C++ runtime the host also uses
+cp "$EOP"/lib/arm64-v8a/{libSDL3,libc++_shared,libsagas_live_graphics}.so "$LIBS/"
 "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIBS/libmain.so"
+
+echo "== disc, shader seed and texture import checks"
+mkdir -p "$B/tests"
+"$JAVA_HOME/bin/javac" --release 11 -encoding UTF-8 -d "$B/tests" \
+  "$ROOT/android/app/java/org/nimbusrecomp/beyblade/Disc.java" "$ROOT/android/tests/DiscTest.java" \
+  "$ROOT/android/app/java/org/nimbusrecomp/beyblade/TexturePack.java" "$ROOT/android/tests/TexturePackTest.java" \
+  "$ROOT/android/app/java/org/nimbusrecomp/beyblade/ShaderSeed.java" "$ROOT/android/tests/ShaderSeedTest.java"
+"$JAVA_HOME/bin/java" -cp "$B/tests" org.nimbusrecomp.beyblade.DiscTest
+"$JAVA_HOME/bin/java" -cp "$B/tests" org.nimbusrecomp.beyblade.TexturePackTest "$ROOT/android/app/icon.png"
+"$JAVA_HOME/bin/java" -cp "$B/tests" org.nimbusrecomp.beyblade.ShaderSeedTest
 
 echo "== resources and Java"
 RES="$B/res"
 rm -rf "$RES" "$B/java" "$B/classes" && mkdir -p "$RES/values" "$RES/mipmap-xxhdpi" "$B/classes"
-REL_SPECS="$(tr '\r\n' '  ' < "$ROOT/lift/rel-images.txt" 2>/dev/null | xargs || true)"
-IDLE_SPEC="$(tr -d '\r\n ' < "$ROOT/lift/idle.txt" 2>/dev/null || true)"
-printf '<resources><string name="eop_version">%s</string><string name="rel_images">%s</string><string name="idle_spec">%s</string></resources>\n' \
-  "$EOP_VERSION" "$REL_SPECS" "$IDLE_SPEC" > "$RES/values/strings.xml"
+NM_TOOL="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+python3 -IB - "$ROOT" "$RES/values/strings.xml" "$LIBS" "$EOP_VERSION" "$NM_TOOL" <<'PY_INNER'
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from xml.etree import ElementTree as ET
+
+root = Path(sys.argv[1])
+strings_out = Path(sys.argv[2])
+libs = Path(sys.argv[3])
+eop_ver = sys.argv[4]
+nm_tool = sys.argv[5]
+
+sys.path.insert(0, str(root / "scripts"))
+from beydisc import GAMES
+
+bundle_core = os.environ.get("BEY_BUNDLE_CORE", "").strip()
+allow_pgo_instr = os.environ.get("BEY_ALLOW_PGO_INSTR", "0") != "0"
+record_sessions = os.environ.get("BEY_RECORD_SESSIONS", "0") != "0"
+
+if bundle_core:
+    cpath = Path(bundle_core)
+    if not cpath.is_file():
+        sys.exit(f"BEY_BUNDLE_CORE not found: {cpath}")
+    hdr = cpath.open("rb").read(20)
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1 or hdr[18] != 0xB7:
+        sys.exit("BEY_BUNDLE_CORE is not a 64-bit little-endian ARM64 ELF shared library")
+    syms = subprocess.check_output([nm_tool, "-D", "--defined-only", str(cpath)], text=True)
+    if "nimbus_core_build_id_v1" not in syms:
+        sys.exit("BEY_BUNDLE_CORE is missing nimbus_core_build_id_v1 (LAN core identity required)")
+    if not allow_pgo_instr and "__llvm_prf_" in syms:
+        sys.exit("Refusing to bundle an instrumented PGO core into a release APK (PARITY 6.4)")
+    dst = libs / "libGBTE70.so"
+    shutil.copyfile(cpath, dst)
+    print(f"Bundled verified libGBTE70.so ({dst.stat().st_size} B, sha256 {hashlib.sha256(dst.read_bytes()).hexdigest()})")
+
+seed = os.environ.get("BEY_SHADER_SEED", "").strip()
+pin = os.environ.get("BEY_SHADER_SEED_SHA256", "").strip()
+if pin and not seed:
+    sys.exit("Set BEY_SHADER_SEED when providing BEY_SHADER_SEED_SHA256")
+fingerprint = ""
+if seed:
+    spath = Path(seed)
+    if not spath.is_file() or spath.stat().st_size > (64 << 20):
+        sys.exit("BEY_SHADER_SEED must be a finalized Aurora SQLite database")
+    payload = spath.read_bytes()
+    fingerprint = hashlib.sha256(payload).hexdigest()
+    if pin and fingerprint != pin.lower():
+        sys.exit("Shader seed SHA-256 mismatch")
+    asset = libs.parents[1] / "assets" / "shaders" / "initial_pipeline_cache.db"
+    asset.parent.mkdir(parents=True, exist_ok=True)
+    asset.write_bytes(payload)
+    db = sqlite3.connect(asset.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            sys.exit("Invalid shader seed database")
+        if db.execute("SELECT value FROM aurora_schema").fetchall() != [(1,)]:
+            sys.exit("Unsupported Aurora shader seed schema")
+        if set(db.execute("SELECT name FROM sqlite_master WHERE type='table'")) != {("aurora_schema",), ("pipeline_cache",)}:
+            sys.exit("Unexpected table in shader seed")
+        counts = list(db.execute("SELECT type,config_version,config_size,length(config),count(*) "
+                                 "FROM pipeline_cache GROUP BY 1,2,3,4"))
+        if not any(t == 3 for t, *_ in counts) or any(
+                (t, v, n) not in {(3, 20, 876), (0, 2, 12), (4, 2, 16)} or n != size
+                for t, v, n, size, _ in counts):
+            sys.exit("Shader seed contains incompatible pipeline descriptions")
+        print("Verified shader seed:", sum(row[-1] for row in counts), "pipelines")
+    finally:
+        db.close()
+
+rel_file = root / "lift" / "rel-images.txt"
+rel_specs = " ".join(rel_file.read_text().split()) if rel_file.is_file() else ""
+idle_file = root / "lift" / "idle.txt"
+idle_spec = idle_file.read_text().strip() if idle_file.is_file() else ""
+if idle_spec and idle_spec != "0" and not re.fullmatch(r"0x[0-9a-fA-F]+:-?[0-9]+", idle_spec):
+    sys.exit(f"Invalid idle specification: {idle_spec}")
+
+r = ET.Element("resources")
+ET.SubElement(r, "string", name="shader_seed_digest").text = fingerprint
+ET.SubElement(r, "bool", name="bundled_cores").text = "true" if bundle_core else "false"
+ET.SubElement(r, "bool", name="record_sessions").text = "true" if record_sessions else "false"
+ET.SubElement(r, "string", name="eop_version").text = eop_ver
+ET.SubElement(r, "string", name="rel_images").text = rel_specs
+ET.SubElement(r, "string", name="idle_spec").text = "" if idle_spec == "0" else idle_spec
+discs = ET.SubElement(r, "string-array", name="disc_digests")
+for game, (_, digest) in GAMES.items():
+    ET.SubElement(discs, "item").text = f"{game}={digest}"
+ET.ElementTree(r).write(strings_out, encoding="utf-8")
+PY_INNER
+
 cp "$ROOT/android/app/icon.png" "$RES/mipmap-xxhdpi/icon.png"
 "$ANDROID_BUILD_TOOLS/aapt2" compile --dir "$RES" -o "$B/res.zip"
 "$ANDROID_BUILD_TOOLS/aapt2" link -o "$B/base.apk" -I "$ANDROID_JAR" --manifest "$ROOT/android/app/AndroidManifest.xml" \
   --java "$B/java" --auto-add-overlay "$B/res.zip" --min-sdk-version 30 --target-sdk-version 33
 SDLJ="$EOP/java"
 mapfile -d "" -t java_files < <(find "$ROOT/android/app/java" "$SDLJ" "$B/java" -name '*.java' -print0)
-"$JAVA_HOME/bin/javac" -source 11 -target 11 -nowarn -encoding UTF-8 -cp "$ANDROID_JAR" -d "$B/classes" "${java_files[@]}"
+"$JAVA_HOME/bin/javac" --release 11 -nowarn -encoding UTF-8 -cp "$ANDROID_JAR" -d "$B/classes" "${java_files[@]}"
 mapfile -d "" -t classes < <(find "$B/classes" -name '*.class' -print0)
 "$ANDROID_BUILD_TOOLS/d8" --release --min-api 30 --lib "$ANDROID_JAR" --output "$B" "${classes[@]}"
 
 echo "== APK"
 cp "$B/base.apk" "$B/unsigned.apk"
-(cd "$B" && zip -qj unsigned.apk classes.dex && cd apk && zip -qr ../unsigned.apk lib)
+(cd "$B" && zip -qj unsigned.apk classes.dex && cd apk
+  zip -qr ../unsigned.apk lib
+  if [ -f assets/shaders/initial_pipeline_cache.db ]; then
+    zip -q ../unsigned.apk assets/shaders/initial_pipeline_cache.db
+  fi
+)
 "$ANDROID_BUILD_TOOLS/zipalign" -f -P 16 4 "$B/unsigned.apk" "$B/aligned.apk"
 if [ ! -f "$KEYSTORE" ]; then
   echo "android/build.sh: no signing key yet: making $KEYSTORE (keep it: updates must be signed with the same key)"
@@ -72,6 +190,13 @@ if [ ! -f "$KEYSTORE" ]; then
     -keyalg RSA -keysize 3072 -validity 20000 -dname "CN=Beyblade VForce port" >/dev/null 2>&1
 fi
 "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass "pass:${BEY_KEY_PASS:-beyblade-android}" --ks-key-alias beyblade \
-  --out "$OUT/beyblade.apk" "$B/aligned.apk"
-"$ANDROID_BUILD_TOOLS/apksigner" verify "$OUT/beyblade.apk"
-ls -la "$OUT/beyblade.apk"
+  --out "$APK_OUT" "$B/aligned.apk"
+"$ANDROID_BUILD_TOOLS/apksigner" verify "$APK_OUT"
+"$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 4 "$APK_OUT"
+for lib in "$LIBS"/*.so; do
+  unzip -p "$APK_OUT" "lib/arm64-v8a/${lib##*/}" | cmp - "$lib"
+done
+if [ -n "${BEY_SHADER_SEED:-}" ]; then
+  unzip -p "$APK_OUT" assets/shaders/initial_pipeline_cache.db | cmp - "$BEY_SHADER_SEED"
+fi
+ls -lh "$APK_OUT"

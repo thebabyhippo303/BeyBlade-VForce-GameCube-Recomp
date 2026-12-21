@@ -13,7 +13,11 @@ import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
 import java.io.File;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.Locale;
+import java.util.TimeZone;
 
 /** One game, in its own process: the host (libmain.so) runs as SDL's main with the arguments the launcher chose. */
 public class GameActivity extends SDLActivity {
@@ -24,6 +28,8 @@ public class GameActivity extends SDLActivity {
 
     @Override protected void onCreate(Bundle state) {
         try {
+            String title = getIntent().getStringExtra("title");
+            if (title != null) Os.setenv("NIMBUS_GAME_TITLE", title, true);
             Os.setenv("NIMBUS_GAME_ID", getIntent().getStringExtra("game"), true);
             if (getIntent().getBooleanExtra("local2", false)) Os.setenv("NIMBUS_LOCAL_2P", "both", true);
             else Os.unsetenv("NIMBUS_LOCAL_2P");
@@ -58,6 +64,20 @@ public class GameActivity extends SDLActivity {
         a.add("--disc"); a.add(disc != null ? "/proc/self/fd/" + disc.getFd() : "(the disc could not be opened)");
         a.add("--eop"); a.add(new File(getApplicationInfo().nativeLibraryDir, "libsagas_live_graphics.so").getPath());
         a.add("--eop-dir"); a.add(new File(work, "eop").getPath());
+        a.add("--target-fps"); a.add("60");
+        try {
+            File shaders = ShaderSeed.prepare(getCodeCacheDir(), getString(R.string.shader_seed_digest),
+                    () -> getAssets().open("shaders/" + ShaderSeed.NAME));
+            if (shaders != null) {
+                a.add("--shader-seed"); a.add(shaders.getAbsolutePath());
+            }
+        } catch (java.io.IOException e) {
+            android.util.Log.w("beyblade", "Bundled shader seed unavailable. Using device cache.");
+        }
+        String pack = getIntent().getStringExtra("texturePack");
+        if (pack != null && new File(pack).isDirectory()) {
+            a.add("--texture-pack"); a.add(pack);
+        }
         a.add("--save-dir"); a.add(Paths.saves(this, game).getPath());
         String lan = getIntent().getStringExtra("lan");
         if ("host".equals(lan)) { a.add("--lan-host"); a.add("--lan-name"); a.add(android.os.Build.MODEL); }
@@ -66,6 +86,12 @@ public class GameActivity extends SDLActivity {
             a.add("--lan-join");
             a.add(address == null || address.isEmpty() ? "auto" : address);
             a.add("--lan-name"); a.add(android.os.Build.MODEL);
+        }
+        if (lan == null && getIntent().getBooleanExtra("recordSession", false)) {
+            SimpleDateFormat fmt = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US);
+            fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+            File krec = new File(Paths.pgoDir(this), game + "-" + fmt.format(new Date()) + ".krec");
+            a.add("--record-session"); a.add(krec.getAbsolutePath());
         }
         return a.toArray(new String[0]);
     }
