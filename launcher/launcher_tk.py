@@ -85,7 +85,7 @@ def main(L):
     grid = ttk.Frame(setup, style="Card.TFrame")
     grid.pack(fill="x", pady=8)
     rows = {}
-    for i, (key, name) in enumerate((("disc", "Disc"), ("renderer", "Renderer"), ("host", "Host"), ("game", "Game"))):
+    for i, (key, name) in enumerate((("disc", "Disc"), ("renderer", "Renderer"), ("host", "Host"), ("game", "Game"), ("textures", "HD textures"))):
         ttk.Label(grid, text=name, style="Card.TLabel").grid(row=i, column=0, sticky="nw", padx=(0, 12), pady=2)
         v = tk.Label(grid, text="", bg=CARD, fg=TEXT, justify="left", anchor="w", wraplength=300)
         v.grid(row=i, column=1, sticky="w", pady=2)
@@ -95,6 +95,12 @@ def main(L):
     ttk.Button(btns, text="Choose disc…", style="Ghost.TButton", command=lambda: on_choose()).pack(side="left")
     setup_btn = ttk.Button(btns, text="Set up…", style="Ghost.TButton", command=lambda: on_setup())
     setup_btn.pack(side="left", padx=(8, 0))
+    tex_btns = ttk.Frame(setup, style="Card.TFrame")
+    tex_btns.pack(anchor="w", pady=(0, 4))
+    tex_btn = ttk.Button(tex_btns, text="HD textures…", style="Ghost.TButton", command=lambda: on_choose_textures())
+    tex_btn.pack(side="left")
+    tex_clear_btn = ttk.Button(tex_btns, text="Clear pack", style="Ghost.TButton", command=lambda: on_clear_textures())
+    tex_clear_btn.pack(side="left", padx=(8, 0))
     more = ttk.Frame(setup, style="Card.TFrame")
     more.pack(side="bottom", anchor="w")
     for label, cb in (("Controls", lambda: on_controls()), ("Saves folder", lambda: on_saves()), ("About", lambda: on_about())):
@@ -146,6 +152,16 @@ def main(L):
                    command=lambda v: (settings.__setitem__("volume", int(float(v))), save()))
     vol.set(settings.get("volume", 100))
     vol.pack(side="right", fill="x", expand=True, padx=(12, 0))
+    lr = ttk.Frame(card, style="Card.TFrame")
+    lr.pack(fill="x", pady=4)
+    ttk.Label(lr, text="LAN host (join)", style="Card.TLabel").pack(side="left")
+    lan_host_var = tk.StringVar(value=str(settings.get("lan_host") or ""))
+    lan_host_entry = tk.Entry(lr, textvariable=lan_host_var, bg="#252b3a", fg=TEXT, insertbackground=TEXT,
+                              relief="flat", highlightthickness=1, highlightbackground="#394154")
+    lan_host_entry.pack(side="right", fill="x", expand=True, padx=(12, 0))
+    lan_host_var.trace_add("write", lambda *_: (settings.__setitem__("lan_host", lan_host_var.get().strip()), save()))
+    tk.Label(card, text="LAN play requires the same compiled core on both devices. Leave LAN host blank for auto-discovery or enter a host IP.",
+             bg=CARD, fg=SUB, justify="left", wraplength=360).pack(anchor="w", pady=(2, 4))
     tip = tk.Label(card, text=L.LAUNCH_TIP, bg=CARD, fg=SUB, justify="left", wraplength=360)
     tip.pack(side="bottom", anchor="w")
 
@@ -158,10 +174,16 @@ def main(L):
 
     def refresh():
         st = L.status(settings)
+        has_tex = bool((settings.get("texture_packs") or {}).get(settings["game"]))
         for k, (ok, msg) in st.items():
-            rows[k].configure(text=("✓ " if ok else "✗ ") + msg, fg=GOOD if ok else BAD)
+            if k == "textures" and not has_tex:
+                rows[k].configure(text=msg, fg=SUB)
+            else:
+                rows[k].configure(text=("✓ " if ok else "✗ ") + msg, fg=GOOD if ok else BAD)
         idle = state["proc"] is None
         setup_btn.state(["!disabled"] if idle else ["disabled"])
+        tex_btn.state(["!disabled"] if idle else ["disabled"])
+        tex_clear_btn.state(["!disabled"] if (idle and has_tex) else ["disabled"])
         ready = all(ok for ok, _ in st.values()) and idle
         for b in (play_btn, local2_btn, lan_join_btn):
             b.state(["!disabled"] if ready else ["disabled"])
@@ -179,7 +201,7 @@ def main(L):
 
     def on_choose():
         path = filedialog.askopenfilename(title=f"Choose the {L.SHORT[settings['game']]} disc",
-                                          filetypes=[("GameCube disc", "*.iso *.gcm *.7z *.zip"), ("All files", "*.*")])
+                                          filetypes=[("GameCube disc", "*.iso *.gcm *.rvz *.wia *.7z *.zip"), ("All files", "*.*")])
         if not path:
             return
         try:
@@ -196,6 +218,54 @@ def main(L):
             note.configure(text=f"{L.SHORT[gid]} disc chosen.")
         else:
             note.configure(text="That is not a Beyblade VForce: Super Tournament Battle disc.")
+        refresh()
+
+    def on_choose_textures():
+        gid = settings["game"]
+        choice = messagebox.askyesnocancel(
+            f"HD texture pack for {L.SHORT[gid]}",
+            f"Choose Yes to pick a .zip/.7z HD texture pack archive for {L.SHORT[gid]} ({gid}),\n"
+            "or No to pick an extracted texture pack folder."
+        )
+        if choice is None:
+            return
+        if choice:
+            path = filedialog.askopenfilename(
+                title=f"Choose {L.SHORT[gid]} HD texture pack archive",
+                filetypes=[("Texture pack archive", "*.zip *.7z"), ("All files", "*.*")]
+            )
+            if not path:
+                return
+
+            def done(rc, out):
+                lines = [l.strip() for l in out.splitlines() if l.strip() and not l.strip().startswith("beypack:")]
+                if rc == 0 and lines:
+                    settings.setdefault("texture_packs", {})[gid] = lines[-1]
+                    save()
+                    note.configure(text=f"HD texture pack unpacked and linked for {L.SHORT[gid]}.")
+                else:
+                    err = [l.strip() for l in out.splitlines() if "beypack:" in l]
+                    note.configure(text=err[-1] if err else "That archive was not a valid texture pack for this game.")
+                refresh()
+            run_logged("Importing HD texture pack", [console_python(), "-I", str(L.ROOT / "scripts" / "beypack.py"), "import", gid, path], done)
+        else:
+            path = filedialog.askdirectory(title=f"Choose {L.SHORT[gid]} HD texture pack folder")
+            if not path:
+                return
+            ok, root_dir, msg = L.beypack.check_dir(gid, path)
+            if not ok:
+                note.configure(text=f"Texture pack refused: {msg}")
+                return
+            settings.setdefault("texture_packs", {})[gid] = str(root_dir)
+            save()
+            note.configure(text=f"HD texture pack linked for {L.SHORT[gid]}: {msg}")
+            refresh()
+
+    def on_clear_textures():
+        gid = settings["game"]
+        settings.setdefault("texture_packs", {}).pop(gid, None)
+        save()
+        note.configure(text=f"HD texture pack cleared for {L.SHORT[gid]}.")
         refresh()
 
     def on_lan_host():
@@ -216,13 +286,18 @@ def main(L):
         logs.mkdir(parents=True, exist_ok=True)
         state["log"] = logs / time.strftime("run-%Y%m%d-%H%M%S.log")
         extra = []
-        name = socket.gethostname()
+        name = os.environ.get("KAMI_LAN_NAME") or socket.gethostname()
+        lan_target = str(settings.get("lan_host") or "").strip() or "auto"
         if lan == "host":
             extra = ["--lan-host", "--lan-name", name]
         elif lan == "join":
-            extra = ["--lan-join", "auto", "--lan-name", name]
+            extra = ["--lan-join", lan_target, "--lan-name", name]
         env = dict(os.environ, BEY_WORK=str(L.WORK))
         env.pop("NIMBUS_LOCAL_2P", None)
+        env.pop("BEY_TEX_PACK", None)
+        tex = (settings.get("texture_packs") or {}).get(settings["game"], "")
+        if tex:
+            env["BEY_TEX_PACK"] = tex
         if local2:
             env["NIMBUS_LOCAL_2P"] = "both"  # one window, two players (Eye of Providence)
         if os.name == "nt":
@@ -237,10 +312,11 @@ def main(L):
         state["lan"] = lan
         game = L.SHORT[settings["game"]]
         if lan == "host":
-            note.configure(text=f"Hosting {game} on your local network: waiting for a player to choose JOIN ON LAN. "
-                                "You are player 1. (STOP LAN GAME cancels.)")
+            note.configure(text=f"Hosting {game} on your local network: waiting for a player with the same compiled core "
+                                "to choose JOIN ON LAN. You are player 1. (STOP LAN GAME cancels.)")
         elif lan == "join":
-            note.configure(text=f"Looking for a {game} host on your local network… You are player 2.")
+            where = f"at {lan_target}" if lan_target != "auto" else "on your local network"
+            note.configure(text=f"Joining {game} {where}… (Both players must use the same compiled core.) You are player 2.")
         else:
             what = " with two players" if local2 else ""
             note.configure(text=f"Playing {game}{what}… (close the game window to come back here)")

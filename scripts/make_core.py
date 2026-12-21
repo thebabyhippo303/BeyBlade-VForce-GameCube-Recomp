@@ -37,6 +37,12 @@ FASTMEM_ENV = "BEY_FASTMEM"
 PSFAST_ENV = "BEY_PSFAST"
 SPLIT_COLD_ENV = "BEY_SPLIT_COLD"
 NO_WSL_ENV = "BEY_NO_WSL"
+PGO_GEN_ENV = "BEY_PGO_GEN"
+PGO_USE_ENV = "BEY_PGO_USE"
+LTO_ENV = "BEY_LTO"
+BOLT_RELOCS_ENV = "BEY_BOLT_EMIT_RELOCS"
+MARCH_ENV = "BEY_MARCH"
+OUT_NAME_ENV = "BEY_OUT_NAME"
 KIT_COMMIT = "70c9e2c9b58d974e8929e955878f051981de7795"
 KIT_ZIP_URL = f"https://github.com/thebabyhippo303/Nimbus-Lifter/archive/{KIT_COMMIT}.zip"
 LLVM_MINGW = "llvm-mingw-20261215-ucrt-x86_64"
@@ -405,6 +411,17 @@ def main(argv):
     use_fastmem = os.environ.get(FASTMEM_ENV, "0") != "0"
     use_psfast = os.environ.get(PSFAST_ENV, "1") != "0"
     use_split_cold = (not coff_pe) and (os.environ.get(SPLIT_COLD_ENV, "1") != "0")
+    pgo_gen = os.environ.get(PGO_GEN_ENV, "").strip()
+    pgo_use = os.environ.get(PGO_USE_ENV, "").strip()
+    lto_mode = os.environ.get(LTO_ENV, "").strip().lower()
+    emit_relocs = (not coff_pe) and (os.environ.get(BOLT_RELOCS_ENV, "0") != "0")
+    march = os.environ.get(MARCH_ENV, "").strip()
+    if pgo_gen and pgo_use:
+        print("make_core: BEY_PGO_GEN and BEY_PGO_USE are mutually exclusive", file=sys.stderr)
+        return 2
+    if pgo_use and not Path(pgo_use).is_file():
+        print(f"make_core: BEY_PGO_USE profile not found: {pgo_use}", file=sys.stderr)
+        return 2
     jobs = int(os.environ.get("JOBS") or (os.cpu_count() or 4))
     started = time.monotonic()
 
@@ -447,13 +464,21 @@ def main(argv):
     obj_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        def build_flags(raw_flags):
+        def build_flags(raw_flags, allow_lto=True):
             flt = [f for f in raw_flags if not (coff_pe and f == "-fPIC") and not (use_fastmem and f == "-DNIMBUS_NO_FASTMEM")]
             flt += ["-Ifuncs", f"-{opt}"]
+            if march:
+                flt += [f"-march={march}"]
             if not coff_pe:
                 flt += ["-fno-semantic-interposition", "-ffunction-sections"]
             if use_fastmem:
                 flt += ["-DNIMBUS_FM_NAKED", "-DNIMBUS_FM_NAKED_PLAIN"]
+            if pgo_gen:
+                flt += [f"-fprofile-generate={pgo_gen}"]
+            elif pgo_use:
+                flt += [f"-fprofile-use={pgo_use}", "-Wno-profile-instr-out-of-date", "-Wno-profile-instr-unprofiled"]
+            if allow_lto and lto_mode in ("thin", "full"):
+                flt += ["-flto=thin" if lto_mode == "thin" else "-flto"]
             return flt
 
         staged_main, st_main = psfast_mod.stage_tree(
@@ -462,8 +487,8 @@ def main(argv):
         stamp = kami.image_stamper(work)
         build_ids = {"main": stamp(src_dir, staged_main, optimization=opt,
                                    psfast=use_psfast, fastmem=use_fastmem)}
-        main_flags = build_flags(plan["flags"])
-        print(f"make_core: compiling main ({len(plan['units'])} units, psfast={st_main['sites']} sites, fastmem={use_fastmem}) at -{opt} ({jobs} jobs)...", flush=True)
+        main_flags = build_flags(plan["flags"], allow_lto=True)
+        print(f"make_core: compiling main ({len(plan['units'])} units, psfast={st_main['sites']} sites, fastmem={use_fastmem}, lto={lto_mode or 'off'}, pgo={'gen' if pgo_gen else ('use' if pgo_use else 'off')}) at -{opt} ({jobs} jobs)...", flush=True)
         objs = compile_units(cc, staged_main, plan["units"], main_flags, obj_dir / "main", jobs,
                              coff_pe=coff_pe, include_roundeven=True)
         req_exports = list(plan.get("exports", [])) + ["nimbus_core_build_id_v1"]
@@ -483,7 +508,8 @@ def main(argv):
             )
             build_ids[prefix] = stamp(img_src, staged_img, optimization=opt,
                                       psfast=use_psfast, fastmem=use_fastmem)
-            img_flags = build_flags(img_plan["flags"])
+            # REL objects are renamed via llvm-objcopy --redefine-syms, which requires native ELF/COFF objects (not LTO bitcode).
+            img_flags = build_flags(img_plan["flags"], allow_lto=False)
             print(f"make_core: compiling image {prefix} ({img['id']}, {len(img_plan['units'])} units, psfast={st_img['sites']} sites)...", flush=True)
             img_objs = compile_units(cc, staged_img, img_plan["units"], img_flags, obj_dir / prefix, jobs,
                                      coff_pe=coff_pe, include_roundeven=False)
@@ -494,14 +520,21 @@ def main(argv):
             if src_uses_direct_gx(img_src) and (prefix + "nimbus_gx_stream") not in req_exports:
                 req_exports.append(prefix + "nimbus_gx_stream")
 
-        module = dst / f"{game}{ext}"
+        out_name = os.environ.get(OUT_NAME_ENV, "").strip() or f"{game}{ext}"
+        module = dst / out_name
         candidate = obj_dir / module.name
         link_cmd = [str(cc), "-shared"]
+        if pgo_gen:
+            link_cmd += [f"-fprofile-generate={pgo_gen}"]
+        if lto_mode in ("thin", "full"):
+            link_cmd += ["-flto=thin" if lto_mode == "thin" else "-flto"]
         if coff_pe:
             link_cmd += ["-Wl,--export-all-symbols", "-o", str(candidate), *map(str, objs)]
         else:
             link_cmd += ["-Wl,-z,defs", "-Wl,-Bsymbolic-functions"]
-            if use_split_cold:
+            if emit_relocs:
+                link_cmd += ["-Wl,--emit-relocs"]
+            if use_split_cold or lto_mode in ("thin", "full"):
                 # Prefer lld when available. GNU ld joins the cold section to
                 # .text by default, without needing the lld-specific option.
                 lld = cc.with_name("ld.lld")
@@ -509,7 +542,9 @@ def main(argv):
                     found = shutil.which("ld.lld-20") or shutil.which("ld.lld")
                     lld = Path(found) if found else None
                 if lld:
-                    link_cmd.extend([f"--ld-path={lld}", "-Wl,-z,keep-text-section-prefix"])
+                    link_cmd.extend([f"--ld-path={lld}"])
+                    if use_split_cold:
+                        link_cmd.extend(["-Wl,-z,keep-text-section-prefix"])
             link_cmd += ["-o", str(candidate), *map(str, objs), "-lm"]
         subprocess.run(link_cmd, check=True)
         if coff_pe:
