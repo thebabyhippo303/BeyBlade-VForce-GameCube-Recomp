@@ -197,7 +197,17 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
     elif pgo_use:
         link_flags.append(f"-fprofile-use={pgo_use}")
     if emit_relocs:
-        link_flags += ["-Wl,--emit-relocs", "-Wl,--pack-dyn-relocs=none"]
+        real_lld = Path(cc).resolve().parent / "ld.lld"
+        nofix = tmp_path / "ld.lld"
+        nofix.write_text(
+            "#!/usr/bin/env bash\n"
+            "args=()\n"
+            "for a in \"$@\"; do [ \"$a\" = \"--fix-cortex-a53-843419\" ] || args+=(\"$a\"); done\n"
+            f"exec \"{real_lld}\" \"${{args[@]}}\"\n",
+            encoding="utf-8",
+        )
+        nofix.chmod(0o755)
+        link_flags += [f"--ld-path={nofix}", "-Wl,--emit-relocs", "-Wl,--pack-dyn-relocs=none", "-Wl,--no-relax"]
     subprocess.run([cc, *link_flags, "-o", str(raw_so), *map(str, objects), "-lm"], check=True)
     if keep_unstripped:
         kp = Path(keep_unstripped)
