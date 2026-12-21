@@ -167,10 +167,15 @@ with tempfile.TemporaryDirectory(dir=out_dir, prefix=".obj-") as tmp:
         img_src = ppc_dir / img["source"]
         img_plan = json.loads((img_src / "build.json").read_text())
         total_units += len(img_plan["units"])
-        parts, st_img = compile_tree(img_src, img_plan, tmp_path / f"src_{prefix}", tmp_path / f"obj_{prefix}", prefix, allow_lto=False)
+        parts, st_img = compile_tree(img_src, img_plan, tmp_path / f"src_{prefix}", tmp_path / f"obj_{prefix}", prefix, allow_lto=True)
         ps_summary[prefix] = st_img
         joined = tmp_path / f"{prefix}image.o"
-        subprocess.run([cc, "-r", "-nostdlib", "-o", str(joined), *map(str, parts)], check=True)
+        rel_r = ["-r", "-nostdlib"]
+        if lto_mode in ("thin", "full"):
+            rel_r.append("-flto=thin" if lto_mode == "thin" else "-flto")
+        if pgo_use:
+            rel_r.append(f"-fprofile-use={pgo_use}")
+        subprocess.run([cc, *rel_r, "-o", str(joined), *map(str, parts)], check=True)
         listing = subprocess.check_output([nm, "--defined-only", "--extern-only", str(joined)], text=True)
         names = sorted({line.split()[-1] for line in listing.splitlines()
                         if line.split() and not line.split()[-1].startswith("__start_") and not line.split()[-1].startswith("__stop_")})
