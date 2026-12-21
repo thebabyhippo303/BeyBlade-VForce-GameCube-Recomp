@@ -499,6 +499,15 @@ def main(argv):
                 if fm_sym not in req_exports:
                     req_exports.append(fm_sym)
 
+        lld = None
+        if not coff_pe:
+            cand = cc.with_name("ld.lld")
+            if cand.is_file():
+                lld = cand
+            else:
+                found = shutil.which("ld.lld-20") or shutil.which("ld.lld")
+                lld = Path(found) if found else None
+
         for img in res.get("images", []):
             prefix = img["prefix"]
             img_src = out / img["source"]
@@ -508,11 +517,22 @@ def main(argv):
             )
             build_ids[prefix] = stamp(img_src, staged_img, optimization=opt,
                                       psfast=use_psfast, fastmem=use_fastmem)
-            # REL objects are renamed via llvm-objcopy --redefine-syms, which requires native ELF/COFF objects (not LTO bitcode).
-            img_flags = build_flags(img_plan["flags"], allow_lto=False)
-            print(f"make_core: compiling image {prefix} ({img['id']}, {len(img_plan['units'])} units, psfast={st_img['sites']} sites)...", flush=True)
+            # On ELF with ld.lld, relocatable ThinLTO (-r -flto) runs full cross-TU inlining inside the REL
+            # and emits a single native ELF64 .o that llvm-objcopy --redefine-syms renames cleanly.
+            rel_lto = (not coff_pe) and (lld is not None) and (lto_mode in ("thin", "full"))
+            img_flags = build_flags(img_plan["flags"], allow_lto=rel_lto)
+            print(f"make_core: compiling image {prefix} ({img['id']}, {len(img_plan['units'])} units, psfast={st_img['sites']} sites, lto={'on' if rel_lto else 'off'})...", flush=True)
             img_objs = compile_units(cc, staged_img, img_plan["units"], img_flags, obj_dir / prefix, jobs,
                                      coff_pe=coff_pe, include_roundeven=False)
+            if rel_lto:
+                joined = obj_dir / f"{prefix}image.o"
+                rel_r = [str(cc), "-r", "-nostdlib", f"--ld-path={lld}",
+                         "-flto=thin" if lto_mode == "thin" else "-flto"]
+                if pgo_use:
+                    rel_r.append(f"-fprofile-use={pgo_use}")
+                rel_r += ["-o", str(joined), *map(str, img_objs)]
+                subprocess.run(rel_r, check=True)
+                img_objs = [joined]
             prefix_image_objects(nm_bin, objcopy_bin, img_objs, prefix, obj_dir)
             objs.extend(img_objs)
             req_exports.append(prefix + "nimbus_core_build_id_v1")
@@ -526,6 +546,8 @@ def main(argv):
         link_cmd = [str(cc), "-shared"]
         if pgo_gen:
             link_cmd += [f"-fprofile-generate={pgo_gen}"]
+        elif pgo_use and lto_mode in ("thin", "full"):
+            link_cmd += [f"-fprofile-use={pgo_use}"]
         if lto_mode in ("thin", "full"):
             link_cmd += ["-flto=thin" if lto_mode == "thin" else "-flto"]
         if coff_pe:
@@ -534,17 +556,10 @@ def main(argv):
             link_cmd += ["-Wl,-z,defs", "-Wl,-Bsymbolic-functions"]
             if emit_relocs:
                 link_cmd += ["-Wl,--emit-relocs"]
-            if use_split_cold or lto_mode in ("thin", "full"):
-                # Prefer lld when available. GNU ld joins the cold section to
-                # .text by default, without needing the lld-specific option.
-                lld = cc.with_name("ld.lld")
-                if not lld.is_file():
-                    found = shutil.which("ld.lld-20") or shutil.which("ld.lld")
-                    lld = Path(found) if found else None
-                if lld:
-                    link_cmd.extend([f"--ld-path={lld}"])
-                    if use_split_cold:
-                        link_cmd.extend(["-Wl,-z,keep-text-section-prefix"])
+            if (use_split_cold or lto_mode in ("thin", "full")) and lld:
+                link_cmd.extend([f"--ld-path={lld}"])
+                if use_split_cold:
+                    link_cmd.extend(["-Wl,-z,keep-text-section-prefix"])
             link_cmd += ["-o", str(candidate), *map(str, objs), "-lm"]
         subprocess.run(link_cmd, check=True)
         if coff_pe:
