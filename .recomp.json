@@ -1,0 +1,52 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Beyblade VForce: Super Tournament Battle",
+  "wikidata": "Q2900446",
+  "system": "GameCube",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "serial": "GBTE70"
+  },
+  "project": "Beyblade VForce: Super Tournament Battle Recomp",
+  "status": "released",
+  "targets": [
+    "Linux",
+    "Windows",
+    "Android",
+    "Steam Deck"
+  ],
+  "toolchain": [
+    "Nimbus Lifter",
+    "Kami-No-Shinden",
+    "Eye of Providence"
+  ],
+  "approach": "Ahead-of-time PowerPC-to-C static recompilation (main.dol + menu.rel + battle.rel) on Kami-No-Shinden and Eye of Providence Direct GX Vulkan renderer",
+  "maintainers": [
+    {
+      "name": "thebabyhippo303",
+      "link": "https://github.com/thebabyhippo303"
+    },
+    {
+      "name": "Animorph Allocations",
+      "link": "https://nimbusrecomp.org/"
+    }
+  ],
+  "links": [
+    {
+      "label": "Website",
+      "url": "https://nimbusrecomp.org/#beyblade"
+    },
+    {
+      "label": "Releases",
+      "url": "https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases"
+    }
+  ],
+  "tags": [
+    "vulkan",
+    "direct-gx",
+    "lan-lockstep",
+    "pgo"
+  ],
+  "notes": "v0.1.0 released across Linux x86-64, Windows x64, and Android arm64 on Kami-No-Shinden and Eye of Providence 0.1.10. Includes pre-warmed shaders, PGO/ThinLTO/BOLT cores, HD texture pack support, local 2P, and cross-platform LAN lockstep. Bring your own USA disc."
+}
