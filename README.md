@@ -5,11 +5,11 @@
 **Native static recompilation of *Beyblade VForce: Super Tournament Battle* (GameCube, USA · `GBTE70`)**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
-[![Release: v0.2.2](https://img.shields.io/badge/Release-v0.2.2%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.2)
+[![Release: v0.2.3](https://img.shields.io/badge/Release-v0.2.3%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.3)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20Windows%2011%20x64%20%7C%20Android%20arm64-2f81f7.svg)](#quick-start)
-[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%209e01e42-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
+[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%205edcd97-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
 [![Lifter: Nimbus Lifter](https://img.shields.io/badge/lifter-Nimbus%20Lifter%20Kit%2007-d29922.svg)](https://github.com/thebabyhippo303/Nimbus-Lifter)
-[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%20v0.1.18-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
+[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%20v0.1.21-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
 [![Multiplayer](https://img.shields.io/badge/multiplayer-Local%20%2B%20UDP%20LAN%20lockstep-8957e5.svg)](#status)
 [![Visit nimbusrecomp.org](https://img.shields.io/badge/web-nimbusrecomp.org-ff69b4.svg)](https://nimbusrecomp.org)
 
@@ -30,11 +30,11 @@
 This standalone release was produced with **Recomp Die Press**, TNRP's streamlined single-file port packaging system for **Linux x86-64 (`.run`)**, **Windows x64 (`.exe`)**, and **Android arm64 (`.apk`)**.
 
 - **More efficient & lightweight:** each game ships as one self-contained standalone launcher instead of a full multi-console hub, with direct intake for `.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, and `.rar` discs.
-- **Current differences vs. TNRP's main Nimbus launcher:** Recomp Die Press builds are still missing a few features from TNRP's main Nimbus launcher — most notably our **pre-built shader tooling**. Until that shader tooling is integrated, **expect occasional mid-game shader compilation stutter** on first playthroughs as new effects appear.
+- **Pre-built Aurora shader warmup:** ships with a verified initial Aurora shader pipeline table (`initial_pipeline_cache.db`, **31 pipelines**) precompiled at startup so shaders warm up before gameplay begins, while any unseen shaders still compile seamlessly on demand.
 - **Same-day upgrades across every port:** because every Recomp Die Press title shares the same pipeline, once shader tooling or any new host, renderer, or launcher feature is integrated, **all Recomp Die Press ports can be re-pressed in a single day** so every game receives the update together.
 
 **Ports built with Recomp Die Press:**
-[Beyblade VForce: Super Tournament Battle](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp) (`GBTE70`) · [Darkened Skye](https://github.com/thebabyhippo303/Darkened-Sky-Recomp) (`GDQE7L`) · [Finding Nemo](https://github.com/thebabyhippo303/Finding-Nemo-Recomp) (`GNEE78`) · [Disney-Pixar Cars](https://github.com/thebabyhippo303/Cars-Recomp-GC-Bringup) (`GKJE78`) · [Hello Kitty Roller Rescue](https://github.com/thebabyhippo303/Hello-Kitty-Roller-Rescue-GC-Recomp) (`GH6EAF`) · [TMNT 3: Mutant Nightmare](https://github.com/thebabyhippo303/TMNT3-GC-RECOMP) (`G3QEA4`) · [Samurai Jack: The Shadow of Aku](https://github.com/thebabyhippo303/Samurai-Jack-The-Shadow-of-Aku-GC-Recomp) (`GJCE8P`) · [BIONICLE Heroes](https://github.com/thebabyhippo303/Bionicle-heros-recomp) (`GVHE4F`)
+[Beyblade VForce: Super Tournament Battle](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp) (`GBTE70`) · [Darkened Skye](https://github.com/thebabyhippo303/Darkened-Sky-Recomp-Bring-Up) (`GDQE7L`) · [Finding Nemo](https://github.com/thebabyhippo303/Finding-Nemo-Recomp-Bringup) (`GNEE78`) · [Disney-Pixar Cars](https://github.com/thebabyhippo303/Cars-Recomp-GC-Bringup) (`GKJE78`) · [Hello Kitty Roller Rescue](https://github.com/thebabyhippo303/Hello-Kitty-Roller-Rescue-GC-Recomp) (`GH6EAF`) · [TMNT 3: Mutant Nightmare](https://github.com/thebabyhippo303/TMNT3-GC-RECOMP) (`G3QEA4`) · [Samurai Jack: The Shadow of Aku](https://github.com/thebabyhippo303/Samurai-Jack-The-Shadow-of-Aku-GC-Recomp) (`GJCE8P`) · [BIONICLE Heroes](https://github.com/thebabyhippo303/Bionicle-heros-recomp) (`GVHE4F`) · [Power Rangers: Dino Thunder](https://github.com/thebabyhippo303/Power-Rangers-Dino-Thunder-Recomp) (`GRUE78`) · [BIONICLE](https://github.com/thebabyhippo303/Bionicle-GC-Recomp) (`GVOE69`) · [Teenage Mutant Ninja Turtles (2003)](https://github.com/thebabyhippo303/TMNT-GC-RECOMP) (`GTFEA4`) · [Battalion Wars](https://github.com/thebabyhippo303/Batallion-Wars-recomp) (`G8WE01`) · [Army Men: RTS](https://github.com/thebabyhippo303/Army-Men-RTS-Recomp-) (`GARE5H`) · [Dragon Ball Z: Sagas, Budokai & Budokai 2](https://github.com/thebabyhippo303/SAGAS-BK-BK2-RECOMP-Rebuilt-on-the-new-Dev-Stack-to-feed-the-other-ports-made-with-it-) (`GZEE70`/`GD7E70`/`GZ3E70`) · **[TNRP GameCube Vault](https://github.com/thebabyhippo303/TNRP-GameCube-Vault)** (all 16 games in one package)
 
 ---
 
@@ -67,7 +67,7 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 | ![Against Ray in the dark stadium, our Bit-Beast on Offense](docs/screenshots/ray-stadium.png) <br> *Dark stadium vs. Ray — Bit-Beast on Offense* | ![A round ends: Sleep Out, "It stopped spinning! Game over!"](docs/screenshots/sleep-out.png) <br> *Round end — Sleep Out* |
 | ![Free Battle against Tyson: the Gimmick screen, overlay at 60 FPS](docs/screenshots/gimmick-tyson.png) <br> *Free Battle vs. Tyson — Gimmick screen at 60 FPS* | ![A missed launch: "Oh no! Launch missed!!", both blades in the stadium](docs/screenshots/missed-launch.png) <br> *Missed launch — both blades in the stadium* |
 
-*All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `0.1.4`.*
+*All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `v0.1.21`.*
 
 ### Launcher, Windows 11 & Android arm64 (3× `1920×1440`)
 
@@ -85,16 +85,16 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 
 ## Quick Start
 
-### Prebuilt Launchers ([`v0.2.2` on Releases](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.2))
+### Prebuilt Launchers ([`v0.2.3` on Releases](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.3))
 
-Download the standalone release for your platform (powered by [Eye of Providence `v0.1.18`](https://github.com/thebabyhippo303/eye-of-providence) with full-range radial sticks, per-axis invert/swap, C-stick sensitivity, fixed rebinding, and a live stick monitor), select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, or `.rar`), and click **Play** — no coding or setup required. Zero game assets or ROMs are included.
+Download the standalone release for your platform (powered by [Eye of Providence `v0.1.21`](https://github.com/thebabyhippo303/eye-of-providence) with full-range radial sticks, per-axis invert/swap, C-stick sensitivity, fixed rebinding, and a live stick monitor), select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, or `.rar`), and click **Play** — no coding or setup required. Zero game assets or ROMs are included.
 
-| Platform | Download (`v0.2.2`) | Size | How to run |
+| Platform | Download (`v0.2.3`) | Size | How to run |
 | :--- | :--- | ---: | :--- |
-| **Linux x86-64** | [`beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run) | 37.9 MiB | `chmod +x beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run && ./beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` |
-| **Windows x64** | [`beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe) | 38.0 MiB | Double-click to launch |
-| **Android arm64** | [`beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk) | 46.5 MiB | Install APK, choose your disc, and tap **Play** |
-| **Checksums** | [`SHA256SUMS`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/SHA256SUMS) | — | Verify download integrity |
+| **Linux x86-64** | [`beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.3/beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run) | 37.9 MiB | `chmod +x beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run && ./beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` |
+| **Windows x64** | [`beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.3/beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe) | 38.1 MiB | Double-click to launch |
+| **Android arm64** | [`beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.3/beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk) | 46.5 MiB | Install APK, choose your disc, and tap **Play** |
+| **Checksums** | [`SHA256SUMS`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.3/SHA256SUMS) | — | Verify download integrity |
 - **Cross-platform LAN:** Both players must run the same release build and matching disc; mismatched builds stop cleanly before play.
 - **HD texture packs:** Use **HD textures…** in the launcher to attach an existing `.zip`/`.7z` pack or extracted folder for `GBTE70`.
 
@@ -125,11 +125,11 @@ scripts/desktop.py
 
 ### Building from source — Windows 11 x64
 
-Cross-build on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows) using pinned LLVM-MinGW `20261215`, `Kami-No-Shinden 0bed44b`, and Eye of Providence `0.1.10`.
+Cross-build on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows) using pinned LLVM-MinGW `20261215`, `Kami-No-Shinden 5edcd97`, and Eye of Providence `v0.1.21`.
 
 ### Building from source — Android arm64
 
-Build from source with NDK r29 + API 35 via `android/make_core.sh` and `android/build.sh` (pinned to `Kami-No-Shinden 0bed44b` and Eye of Providence `0.1.10`). Includes redesigned GameCube touch controls, optional direct Host IPv4 LAN join, HD texture pack import, and the Eye of Providence pre-boot loading screen.
+Build from source with NDK r29 + API 35 via `android/make_core.sh` and `android/build.sh` (pinned to `Kami-No-Shinden 5edcd97` and Eye of Providence `v0.1.21`). Includes redesigned GameCube touch controls, optional direct Host IPv4 LAN join, HD texture pack import, and the Eye of Providence pre-boot loading screen.
 
 ---
 
@@ -155,7 +155,7 @@ Controllers attach automatically as Player 1 through Eye of Providence's SDL3 in
 
 ## Status (`v0.1.0`)
 
-- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 0bed44b`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `0.1.10`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
+- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 5edcd97`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `v0.1.21`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
 - **Known Issues:** Character selection and win screens currently fall short in visual polish while live stadium gameplay is solid; a follow-up patch is planned.
 - **Not yet verified / open:** continuing a saved player after a restart, 4-player local controller gameplay, and listening to audio quality. See [`docs/STATUS.md`](docs/STATUS.md) for the detailed historical bring-up log.
 
@@ -191,7 +191,7 @@ Matched 8.0-second `4,000 Hz` `simpleperf` PMU comparison during live combat bef
 
 Commit `14eaa48` additionally latches `SelectThread` across non-interrupt VI half-lines to skip the remaining spin loop without re-lifting.
 
-#### Linux x86-64 (Eye of Providence `0.1.2` historical baseline)
+#### Linux x86-64 (Eye of Providence `v0.1.21` historical baseline)
 
 Measured 2026-12-18 on Intel Core Ultra 7 155H (Arc graphics, Linux, 15 GB) with the `-O2` core across a deterministic recorded tournament route (21,000 fields = 350 guest seconds; 20,849 pictures), `BEY_FRAME_LOG`:
 

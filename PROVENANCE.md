@@ -181,3 +181,16 @@ header they had, as the copies here do.
 - Eye of Providence pinned to `0.1.7` on Linux/Windows desktop and `0.1.8` on Android arm64.
 - Migrated from in-tree `host/` + `third_party/` onto the shared GPL-3.0 GameCube host **Kami-No-Shinden** (`https://github.com/thebabyhippo303/Kami-No-Shinden`, commit `3a2ebd531e27daf981d5ef1a7b0c7675885658e2`, tree SHA-256 `fccb2d7b4e694622fd283c4b2b544975d952756a24358e4712e5bce0471112bb`, pinned and staged into binary packages by `scripts/kami.py`), which was extracted directly from this port's host with all ARM64 slice-timer (`-48.5%` cycles), shared multi-REL `memfd`, zero-alloc `host_gx_lift`, latched `SelectThread` VI half-line skip, and `KMGL` cross-platform UDP input-lockstep LAN improvements.
 - Added portable Windows x64 multi-REL builders (`scripts/make_core.py`, `scripts/package_windows.sh`, `scripts/package_windows.ps1`, `launcher/launcher_tk.py`) and Android arm64 multi-image REL app & cross-compiler (`android/`), adapted from the GPL-3.0 SBK `v0.1.0` template (`9d565ee`).
+
+## Finished programs, version 0.2.3
+
+| System | File | SHA-256 |
+| :--- | :--- | :--- |
+| Linux x86-64 | `beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` | `3072e5ae318539d40649dc541c4bdd6ad0336e6d15b06b4bf2806a2019427316` |
+| Windows x64 | `beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe` | `a34d3f692cecc3b37044053102401badaa1cc1989782b9c74d90cf62ba834de0` |
+| Android arm64 | `beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk` | `3c79feb7e1cdd671d7f1415d045e0cb6c236a344ecc40e824c45a20621376c55` |
+
+- **Host:** https://github.com/thebabyhippo303/Kami-No-Shinden (`5edcd97a8040bb4d02544514998df20b15785244`)
+- **Renderer:** https://github.com/thebabyhippo303/eye-of-providence (`v0.1.21`)
+- **Lifter:** https://github.com/thebabyhippo303/Nimbus-Lifter (`3afce85e80091062fe991789825548c9d95c1408`)
+- **Bundled shader seed:** `initial_pipeline_cache.db` (31 verified Aurora pipelines precompiled at startup)
