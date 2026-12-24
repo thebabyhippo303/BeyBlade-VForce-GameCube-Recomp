@@ -5,11 +5,11 @@
 **Native static recompilation of *Beyblade VForce: Super Tournament Battle* (GameCube, USA · `GBTE70`)**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
-[![Release: v0.2.1](https://img.shields.io/badge/Release-v0.2.1%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.1)
+[![Release: v0.2.2](https://img.shields.io/badge/Release-v0.2.2%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.2)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20Windows%2011%20x64%20%7C%20Android%20arm64-2f81f7.svg)](#quick-start)
-[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%200bed44b-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
+[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%209e01e42-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
 [![Lifter: Nimbus Lifter](https://img.shields.io/badge/lifter-Nimbus%20Lifter%20Kit%2007-d29922.svg)](https://github.com/thebabyhippo303/Nimbus-Lifter)
-[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%20v0.1.17-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
+[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%20v0.1.18-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
 [![Multiplayer](https://img.shields.io/badge/multiplayer-Local%20%2B%20UDP%20LAN%20lockstep-8957e5.svg)](#status)
 [![Visit nimbusrecomp.org](https://img.shields.io/badge/web-nimbusrecomp.org-ff69b4.svg)](https://nimbusrecomp.org)
 
@@ -32,7 +32,7 @@ This standalone release was produced with **Recomp Die Press**, TNRP's streamlin
 - **Same-day upgrades across every port:** because every Recomp Die Press title shares the same pipeline, once shader tooling or any new host, renderer, or launcher feature is integrated, **all Recomp Die Press ports can be re-pressed in a single day** so every game receives the update together.
 
 **Ports built with Recomp Die Press:**
-[Beyblade VForce: Super Tournament Battle](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp) (`GBTE70`) · [Darkened Skye](https://github.com/thebabyhippo303/Darkened-Sky-Recomp-Bring-Up) (`GDQE7L`) · [Finding Nemo](https://github.com/thebabyhippo303/Finding-Nemo-Recomp-Bringup) (`GNEE78`) · [Disney-Pixar Cars](https://github.com/thebabyhippo303/Cars-Recomp-GC-Bringup) (`GKJE78`) · [Hello Kitty Roller Rescue](https://github.com/thebabyhippo303/Hello-Kitty-Roller-Rescue-GC-Recomp) (`GH6EAF`) · [TMNT 3: Mutant Nightmare](https://github.com/thebabyhippo303/TMNT3-GC-RECOMP) (`G3QEA4`) · [Samurai Jack: The Shadow of Aku](https://github.com/thebabyhippo303/Samurai-Jack-The-Shadow-of-Aku-GC-Recomp) (`GJCE8P`)
+[Beyblade VForce: Super Tournament Battle](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp) (`GBTE70`) · [Darkened Skye](https://github.com/thebabyhippo303/Darkened-Sky-Recomp) (`GDQE7L`) · [Finding Nemo](https://github.com/thebabyhippo303/Finding-Nemo-Recomp) (`GNEE78`) · [Disney-Pixar Cars](https://github.com/thebabyhippo303/Cars-Recomp-GC-Bringup) (`GKJE78`) · [Hello Kitty Roller Rescue](https://github.com/thebabyhippo303/Hello-Kitty-Roller-Rescue-GC-Recomp) (`GH6EAF`) · [TMNT 3: Mutant Nightmare](https://github.com/thebabyhippo303/TMNT3-GC-RECOMP) (`G3QEA4`) · [Samurai Jack: The Shadow of Aku](https://github.com/thebabyhippo303/Samurai-Jack-The-Shadow-of-Aku-GC-Recomp) (`GJCE8P`) · [BIONICLE Heroes](https://github.com/thebabyhippo303/Bionicle-heros-recomp) (`GVHE4F`)
 
 ---
 
@@ -83,16 +83,16 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 
 ## Quick Start
 
-### Prebuilt Launchers ([`v0.2.1` on Releases](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.1))
+### Prebuilt Launchers ([`v0.2.2` on Releases](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.2))
 
-Download the standalone release for your platform (powered by [Eye of Providence `v0.1.17`](https://github.com/thebabyhippo303/eye-of-providence) with full-range radial sticks, per-axis invert/swap, C-stick sensitivity, fixed rebinding, and a live stick monitor), select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, or `.rar`), and click **Play** — no coding or setup required. Zero game assets or ROMs are included.
+Download the standalone release for your platform (powered by [Eye of Providence `v0.1.18`](https://github.com/thebabyhippo303/eye-of-providence) with full-range radial sticks, per-axis invert/swap, C-stick sensitivity, fixed rebinding, and a live stick monitor), select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, or `.rar`), and click **Play** — no coding or setup required. Zero game assets or ROMs are included.
 
-| Platform | Download (`v0.2.1`) | Size | How to run |
+| Platform | Download (`v0.2.2`) | Size | How to run |
 | :--- | :--- | ---: | :--- |
-| **Linux x86-64** | [`beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.1/beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run) | 37.9 MiB | `chmod +x beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run && ./beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` |
-| **Windows x64** | [`beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.1/beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe) | 38.0 MiB | Double-click to launch |
-| **Android arm64** | [`beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.1/beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk) | 46.4 MiB | Install APK, choose your disc, and tap **Play** |
-| **Checksums** | [`SHA256SUMS`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.1/SHA256SUMS) | — | Verify download integrity |
+| **Linux x86-64** | [`beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run) | 37.9 MiB | `chmod +x beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run && ./beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` |
+| **Windows x64** | [`beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe) | 38.0 MiB | Double-click to launch |
+| **Android arm64** | [`beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk) | 46.5 MiB | Install APK, choose your disc, and tap **Play** |
+| **Checksums** | [`SHA256SUMS`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.2/SHA256SUMS) | — | Verify download integrity |
 - **Cross-platform LAN:** Both players must run the same release build and matching disc; mismatched builds stop cleanly before play.
 - **HD texture packs:** Use **HD textures…** in the launcher to attach an existing `.zip`/`.7z` pack or extracted folder for `GBTE70`.
 
