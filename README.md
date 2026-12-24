@@ -23,6 +23,19 @@
 
 ---
 
+## Built with Recomp Die Press
+
+This standalone release was produced with **Recomp Die Press**, TNRP's streamlined single-file port packaging system for **Linux x86-64 (`.run`)**, **Windows x64 (`.exe`)**, and **Android arm64 (`.apk`)**.
+
+- **More efficient & lightweight:** each game ships as one self-contained standalone launcher instead of a full multi-console hub, with direct intake for `.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, and `.rar` discs.
+- **Current differences vs. TNRP's main Nimbus launcher:** Recomp Die Press builds are still missing a few features from TNRP's main Nimbus launcher — most notably our **pre-built shader tooling**. Until that shader tooling is integrated, **expect occasional mid-game shader compilation stutter** on first playthroughs as new effects appear.
+- **Same-day upgrades across every port:** because every Recomp Die Press title shares the same pipeline, once shader tooling or any new host, renderer, or launcher feature is integrated, **all Recomp Die Press ports can be re-pressed in a single day** so every game receives the update together.
+
+**Ports built with Recomp Die Press:**
+[Beyblade VForce: Super Tournament Battle](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp) (`GBTE70`) · [Darkened Skye](https://github.com/thebabyhippo303/Darkened-Sky-Recomp-Bring-Up) (`GDQE7L`) · [Finding Nemo](https://github.com/thebabyhippo303/Finding-Nemo-Recomp-Bringup) (`GNEE78`) · [Disney-Pixar Cars](https://github.com/thebabyhippo303/Cars-Recomp-GC-Bringup) (`GKJE78`) · [Hello Kitty Roller Rescue](https://github.com/thebabyhippo303/Hello-Kitty-Roller-Rescue-GC-Recomp) (`GH6EAF`) · [TMNT 3: Mutant Nightmare](https://github.com/thebabyhippo303/TMNT3-GC-RECOMP) (`G3QEA4`) · [Samurai Jack: The Shadow of Aku](https://github.com/thebabyhippo303/Samurai-Jack-The-Shadow-of-Aku-GC-Recomp) (`GJCE8P`)
+
+---
+
 If you stumbled upon this, you are viewing a live experiment — feel free to fork and follow along at **[nimbusrecomp.org](https://nimbusrecomp.org)**!
 
 A native static-recompilation port of **Beyblade VForce: Super Tournament Battle** (GameCube, `GBTE70`) built with the TNRP method: the game's PowerPC code (`main.dol`, `menu.rel`, and `battle.rel`) is lifted ahead of time to C (**Nimbus Lifter Kit 07**) and compiled into a single native module. A clean GPL-3.0 host supplies guest RAM, Flipper device registers, timing/interrupts, pads, memory card, disc, LAN input lockstep, and AX/MusyX audio DSP mixing. Graphics go exclusively through **Eye of Providence (EoP)**, the TNRP Vulkan renderer, opened as a Direct GX window session. There is no emulator and no interpreter anywhere in this tree, and no fallback path: an unlifted guest address, an unknown device register, or an unrecognised DSP command is a loud stop that names itself.
