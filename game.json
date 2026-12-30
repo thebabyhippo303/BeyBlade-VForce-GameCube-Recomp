@@ -1,0 +1,26 @@
+{
+  "title": "Beyblade VForce: Super Tournament Battle",
+  "slug": "beyblade-vforce-super-tournament-battle-gbte70",
+  "version": "0.2.4",
+  "android_package": "org.nimbusrecomp.beyblade",
+  "games": [
+    {
+      "id": "GBTE70",
+      "title": "Beyblade VForce: Super Tournament Battle",
+      "console": "gc",
+      "main_dol_sha256": "a064c55d3f1f043c2fbe4fbcb5661243bcc357cdbfa2134926469790d79794f0",
+      "target_fps": 0,
+      "idle": "",
+      "lift": {
+        "folder": "lift",
+        "options": [
+          "--pipeline",
+          "chain",
+          "--opt",
+          "O2"
+        ],
+        "disc_files": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name" translatable="false">Beyblade VForce: Super Tournament Battle</string>
+  <string name="shader_seed_digest" translatable="false" />
+  <string name="eop_version" translatable="false">v0.1.24</string>
+  <string name="kami_version" translatable="false">main @ 5edcd97</string>
+  <string-array name="game_ids" translatable="false">
+    <item>GBTE70</item>
+  </string-array>
+  <string-array name="game_titles" translatable="false">
+    <item>Beyblade VForce: Super Tournament Battle</item>
+  </string-array>
+  <string-array name="game_dols" translatable="false">
+    <item>a064c55d3f1f043c2fbe4fbcb5661243bcc357cdbfa2134926469790d79794f0</item>
+  </string-array>
+  <string-array name="game_rels" translatable="false">
+    <item>1:any:0x81800000:m1_ 2:any:0x81800000:m2_ 3:any:0x81800000:m3_ 4:any:0x81800000:m4_ 5:any:0x81800000:m5_ 6:any:0x81800000:m6_</item>
+  </string-array>
+  <string-array name="game_idles" translatable="false">
+    <item />
+  </string-array>
+  <string-array name="game_shader_seeds" translatable="false">
+    <item />
+  </string-array>
+  <integer-array name="game_fps" translatable="false">
+    <item>0</item>
+  </integer-array>
+</resources>

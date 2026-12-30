@@ -1,20 +1,29 @@
-# Game data and everything generated from it stay out of the tree.
+# Build output. work/ holds code generated from your disc: never publish it.
+/work/
+/dist/
+__pycache__/
+
+# Game data
 *.iso
 *.gcm
-*.dol
-*.nkit.iso
-*.zip
+*.rvz
+*.wia
+*.gcz
+*.ciso
 *.7z
-ugc-*.so
-work/
-ppc/
-saves/
+*.zip
+*.dol
+*.rel
+*.gci
 *.raw
-core
-core.*
-# Builds and session output
-build/
-eop-session/
-smoke-out/
-*.log
-__pycache__/
+*.krec
+*.profraw
+*.profdata
+
+# Keys
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+.env
