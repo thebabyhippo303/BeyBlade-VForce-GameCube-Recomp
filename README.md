@@ -69,7 +69,7 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 | ![Against Ray in the dark stadium, our Bit-Beast on Offense](docs/screenshots/ray-stadium.png) <br> *Dark stadium vs. Ray — Bit-Beast on Offense* | ![A round ends: Sleep Out, "It stopped spinning! Game over!"](docs/screenshots/sleep-out.png) <br> *Round end — Sleep Out* |
 | ![Free Battle against Tyson: the Gimmick screen, overlay at 60 FPS](docs/screenshots/gimmick-tyson.png) <br> *Free Battle vs. Tyson — Gimmick screen at 60 FPS* | ![A missed launch: "Oh no! Launch missed!!", both blades in the stadium](docs/screenshots/missed-launch.png) <br> *Missed launch — both blades in the stadium* |
 
-*All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `v0.1.26`.*
+*All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `v0.1.24`.*
 
 ### Launcher, Windows 11 & Android arm64 (3× `1920×1440`)
 
@@ -170,7 +170,7 @@ Controllers attach automatically as Player 1 through Eye of Providence's SDL3 in
 
 ## Status (`v0.1.0`)
 
-- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 6d4b543`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `v0.1.26`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
+- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 5edcd97`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `v0.1.24`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
 - **Known Issues:** Character selection and win screens currently fall short in visual polish while live stadium gameplay is solid; a follow-up patch is planned.
 - **Not yet verified / open:** continuing a saved player after a restart, 4-player local controller gameplay, and listening to audio quality. See [`docs/STATUS.md`](docs/STATUS.md) for the detailed historical bring-up log.
 
