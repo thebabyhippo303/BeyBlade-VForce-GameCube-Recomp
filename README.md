@@ -25,7 +25,7 @@
 
 > **Playability Status:** Mostly playable according to DecompBuddy standards. A finished playthrough has not been completed yet.
 
-> **Android Touch Controls:** On-screen touch controls are available in every game on Android — and always have been — alongside Bluetooth/USB controllers and handheld rumble (`F1` / on-screen Eye button → **Controls**). Any source reporting on a week-old `v0.1.x` build as an official release or claiming touch controls are missing is fake news; nothing has been publicly announced outside our personal subreddit (~12 weekly visitors).
+> **Android Touch Controls:** On-screen touch controls are available in every game on Android, and always have been.
 
 ## Standalone Single-File Releases
 
