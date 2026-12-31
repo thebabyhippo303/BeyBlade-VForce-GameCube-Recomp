@@ -1,7 +1,7 @@
 {
   "title": "Beyblade VForce: Super Tournament Battle",
   "slug": "beyblade-vforce-super-tournament-battle-gbte70",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "android_package": "org.nimbusrecomp.beyblade",
   "games": [
     {

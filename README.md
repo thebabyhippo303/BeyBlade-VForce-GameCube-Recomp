@@ -5,11 +5,11 @@
 **Native static recompilation of *Beyblade VForce: Super Tournament Battle* (GameCube, USA · `GBTE70`)**
 
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
-[![Release: v0.2.4](https://img.shields.io/badge/Release-v0.2.4%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.4)
+[![Release: v0.2.5](https://img.shields.io/badge/Release-v0.2.5%20(Linux%20%2B%20Windows%20%2B%20Android)-brightgreen)](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.5)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20Windows%2011%20x64%20%7C%20Android%20arm64-2f81f7.svg)](#quick-start)
-[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%205edcd97-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
+[![Host: Kami-No-Shinden](https://img.shields.io/badge/host-Kami--No--Shinden%206d4b543-8957e5.svg)](https://github.com/thebabyhippo303/Kami-No-Shinden)
 [![Lifter: Nimbus Lifter](https://img.shields.io/badge/lifter-Nimbus%20Lifter%20Kit%2007-d29922.svg)](https://github.com/thebabyhippo303/Nimbus-Lifter)
-[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%20v0.1.24-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
+[![Renderer: Eye of Providence](https://img.shields.io/badge/renderer-Eye%20of%20Providence%20v0.1.26-0e8a16.svg)](https://github.com/thebabyhippo303/eye-of-providence)
 [![Multiplayer](https://img.shields.io/badge/multiplayer-Local%20%2B%20UDP%20LAN%20lockstep-8957e5.svg)](#status)
 [![Visit nimbusrecomp.org](https://img.shields.io/badge/web-nimbusrecomp.org-ff69b4.svg)](https://nimbusrecomp.org)
 
@@ -67,7 +67,7 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 | ![Against Ray in the dark stadium, our Bit-Beast on Offense](docs/screenshots/ray-stadium.png) <br> *Dark stadium vs. Ray — Bit-Beast on Offense* | ![A round ends: Sleep Out, "It stopped spinning! Game over!"](docs/screenshots/sleep-out.png) <br> *Round end — Sleep Out* |
 | ![Free Battle against Tyson: the Gimmick screen, overlay at 60 FPS](docs/screenshots/gimmick-tyson.png) <br> *Free Battle vs. Tyson — Gimmick screen at 60 FPS* | ![A missed launch: "Oh no! Launch missed!!", both blades in the stadium](docs/screenshots/missed-launch.png) <br> *Missed launch — both blades in the stadium* |
 
-*All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `v0.1.24`.*
+*All gameplay pictures above are from the native port in the Eye of Providence window on Linux, played live with the keyboard (tournament matches against Ozuma and Ray). The last row is a Free Battle against Tyson, started from the launcher with Eye of Providence `v0.1.26`.*
 
 ### Launcher, Windows 11 & Android arm64 (3× `1920×1440`)
 
@@ -85,16 +85,16 @@ A native static-recompilation port of **Beyblade VForce: Super Tournament Battle
 
 ## Quick Start
 
-### Prebuilt Launchers ([`v0.2.4` on Releases](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.4))
+### Prebuilt Launchers ([`v0.2.5` on Releases](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/tag/v0.2.5))
 
-Download the standalone release for your platform (powered by [Eye of Providence `v0.1.24`](https://github.com/thebabyhippo303/eye-of-providence) with full-range radial sticks, per-axis invert/swap, C-stick sensitivity, fixed rebinding, and a live stick monitor), select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, or `.rar`), and click **Play** — no coding or setup required. Zero game assets or ROMs are included.
+Download the standalone release for your platform (powered by [Eye of Providence `v0.1.26`](https://github.com/thebabyhippo303/eye-of-providence) with full-range radial sticks, per-axis invert/swap, C-stick sensitivity, fixed rebinding, and a live stick monitor), select your legally dumped USA `GBTE70` disc (`.iso`, `.gcm`, `.nkit.iso`, `.rvz`, `.wia`, `.ciso`, `.gcz`, `.zip`, `.7z`, or `.rar`), and click **Play** — no coding or setup required. Zero game assets or ROMs are included.
 
-| Platform | Download (`v0.2.4`) | Size | How to run |
+| Platform | Download (`v0.2.5`) | Size | How to run |
 | :--- | :--- | ---: | :--- |
-| **Linux x86-64** | [`beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.4/beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run) | 46.8 MiB | `chmod +x beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run && ./beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` |
-| **Windows x64** | [`beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.4/beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe) | 46.0 MiB | Double-click to launch |
-| **Android arm64** | [`beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.4/beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk) | 54.5 MiB | Install APK, choose your disc, and tap **Play** |
-| **Checksums** | [`SHA256SUMS`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.4/SHA256SUMS) | — | Verify download integrity |
+| **Linux x86-64** | [`beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.5/beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run) | 46.7 MiB | `chmod +x beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run && ./beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` |
+| **Windows x64** | [`beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.5/beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe) | 46.2 MiB | Double-click to launch |
+| **Android arm64** | [`beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.5/beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk) | 54.5 MiB | Install APK, choose your disc, and tap **Play** |
+| **Checksums** | [`SHA256SUMS`](https://github.com/thebabyhippo303/BeyBlade-VForce-GameCube-Recomp/releases/download/v0.2.5/SHA256SUMS) | — | Verify download integrity |
 - **Cross-platform LAN:** Both players must run the same release build and matching disc; mismatched builds stop cleanly before play.
 - **HD texture packs:** Use **HD textures…** in the launcher to attach an existing `.zip`/`.7z` pack or extracted folder for `GBTE70`.
 
@@ -125,17 +125,21 @@ scripts/desktop.py
 
 ### Building from source — Windows 11 x64
 
-Cross-build on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows) using pinned LLVM-MinGW `20261215`, `Kami-No-Shinden 5edcd97`, and Eye of Providence `v0.1.24`.
+Cross-build on Linux via `scripts/package_windows.sh` (or run `scripts\setup.ps1` + `scripts\launcher.cmd` / `PLAY.cmd` on Windows) using pinned LLVM-MinGW `20261215`, `Kami-No-Shinden 6d4b543`, and Eye of Providence `v0.1.26`.
 
 ### Building from source — Android arm64
 
-Build from source with NDK r29 + API 35 via `android/make_core.sh` and `android/build.sh` (pinned to `Kami-No-Shinden 5edcd97` and Eye of Providence `v0.1.24`). Includes redesigned GameCube touch controls, optional direct Host IPv4 LAN join, HD texture pack import, and the Eye of Providence pre-boot loading screen.
+Build from source with NDK r29 + API 35 via `android/make_core.sh` and `android/build.sh` (pinned to `Kami-No-Shinden 6d4b543` and Eye of Providence `v0.1.26`). Includes redesigned GameCube touch controls, optional direct Host IPv4 LAN join, HD texture pack import, and the Eye of Providence pre-boot loading screen.
 
 ---
 
+## Rumble
+
+Game vibration reaches controllers and Android handhelds, at 33% strength by default; `F1` → Controls → Rumble switches it off or changes the strength.
+
 ## Real-Time AI (A.P.I.S)
 
-Eye of Providence `v0.1.24` integrates **[A.P.I.S — Asynchronous Pyramid Inference Shaders](https://github.com/thebabyhippo303/A.P.I.S-Asynchronous-Pyramid-Inference-Shaders)** for zero-stall real-time 4× texture upscaling directly on the GPU:
+Eye of Providence `v0.1.26` integrates **[A.P.I.S — Asynchronous Pyramid Inference Shaders](https://github.com/thebabyhippo303/A.P.I.S-Asynchronous-Pyramid-Inference-Shaders)** for zero-stall real-time 4× texture upscaling directly on the GPU:
 
 - **APIS Scout V2.1 (4×):** lightweight embedded real-time upscaler (~380K folded FP16 parameters) tailored for handhelds, iGPUs, and everyday GPUs.
 - **APIS Worker V2 (4×):** higher-quality embedded real-time upscaler (~4.09M folded FP16 parameters) tailored for discrete GPUs.
@@ -164,7 +168,7 @@ Controllers attach automatically as Player 1 through Eye of Providence's SDL3 in
 
 ## Status (`v0.1.0`)
 
-- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 5edcd97`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `v0.1.24`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
+- **Linux x86-64, Windows x64 & Android arm64 (`v0.1.0`):** Released on [`Kami-No-Shinden 6d4b543`](https://github.com/thebabyhippo303/Kami-No-Shinden) and **Eye of Providence `v0.1.26`** with pre-boot loading screen, pre-warmed `34/34` shader pipelines (`0` mid-game compiles in live runs across all three platforms), 60 FPS performance HUD, live speed selector, HD texture pack support, redesigned Android GameCube touch controls, and cross-platform UDP LAN lockstep (`3/3` matching LAN build IDs).
 - **Known Issues:** Character selection and win screens currently fall short in visual polish while live stadium gameplay is solid; a follow-up patch is planned.
 - **Not yet verified / open:** continuing a saved player after a restart, 4-player local controller gameplay, and listening to audio quality. See [`docs/STATUS.md`](docs/STATUS.md) for the detailed historical bring-up log.
 
@@ -200,7 +204,7 @@ Matched 8.0-second `4,000 Hz` `simpleperf` PMU comparison during live combat bef
 
 Commit `14eaa48` additionally latches `SelectThread` across non-interrupt VI half-lines to skip the remaining spin loop without re-lifting.
 
-#### Linux x86-64 (Eye of Providence `v0.1.24` historical baseline)
+#### Linux x86-64 (Eye of Providence `v0.1.26` historical baseline)
 
 Measured 2026-12-18 on Intel Core Ultra 7 155H (Arc graphics, Linux, 15 GB) with the `-O2` core across a deterministic recorded tournament route (21,000 fields = 350 guest seconds; 20,849 pictures), `BEY_FRAME_LOG`:
 

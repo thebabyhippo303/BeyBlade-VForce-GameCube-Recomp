@@ -6,13 +6,13 @@
 
 `build.py` checks the game ID and `main.dol` before it uses a disc.
 
-## Finished programs, version 0.2.4
+## Finished programs, version 0.2.5
 
 | System | File | SHA-256 |
 | :--- | :--- | :--- |
-| Linux x86-64 | `beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` | `8e95f70f827a2684a948f408a6b6ed36d797903775cc46cdf94f4dc33ab4227a` |
-| Windows x64 | `beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe` | `569301c13c8f84b2e925c4ffdcecd35c599e66142729cf1d4ec65486ddc261ac` |
-| Android arm64 | `beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk` | `40f8e22914476b796b424b43a6aeb4ec2a5347081503d0947ed60bb2aacb8654` |
+| Linux x86-64 | `beyblade-vforce-super-tournament-battle-gbte70-linux-x86_64.run` | `340968b884ad95a324612408b261245ca7d83b38c3d41e780973d84a14b826a5` |
+| Windows x64 | `beyblade-vforce-super-tournament-battle-gbte70-windows-x86_64.exe` | `495a82f858f5e96ed9750fdc95e5ccd01e51329af0aa46062ca3013e2d67089a` |
+| Android arm64 | `beyblade-vforce-super-tournament-battle-gbte70-android-arm64.apk` | `e70842dfa23694fb566f4fad81dec0cd30df2f3185fd3cb8275c37d93956a3c1` |
 
 These record how the programs were made. They don't say how far the game has been played.
 
@@ -20,8 +20,8 @@ These record how the programs were made. They don't say how far the game has bee
 
 | Part | Source | Revision |
 | :--- | :--- | :--- |
-| Host | https://github.com/thebabyhippo303/Kami-No-Shinden | `5edcd97a8040bb4d02544514998df20b15785244` |
-| Renderer | https://github.com/thebabyhippo303/eye-of-providence | `v0.1.24` |
+| Host | https://github.com/thebabyhippo303/Kami-No-Shinden | `6d4b5437bf5b5f779dc0931b54af9e8170af176b` |
+| Renderer | https://github.com/thebabyhippo303/eye-of-providence | `v0.1.26` |
 | Lifter | https://github.com/thebabyhippo303/Nimbus-Lifter | `66c75eb4c045be1be1324e05ce33ac24fa9ce8c0` |
 | SDL 3.4.10 | https://github.com/libsdl-org/SDL | `12b34280415ec8418c864408b93d008a20a6530687ee613d60bfbd20411f2785` (archive SHA-256) |
 
